@@ -11,10 +11,20 @@
 //       it needs from you.
 //   ~/.claude/projects/<folder>/<session>.jsonl
 //       Transcripts: only their last 256 KB, and only while the panel or the
-//       keep-on-top window shows. What a running session is doing now, and how a
-//       finished one's latest turn ended (its question, buttons and reply).
+//       keep-on-top window shows. What a running session is doing now, how a
+//       finished one's latest turn ended (its question, buttons and reply), and
+//       the title of one started in a terminal.
+//   ~/Library/Application Support/Claude/IndexedDB and Session Storage
+//       The Claude app's web cache, only while the panel or the keep-on-top
+//       window shows, and of it only what it keeps of your projects: their
+//       threads (titles, states, times), their names, and the titles of threads
+//       you've been to. The threads' messages are passed over.
 // Never opened: the *.key files beside the live records, and every other file
 // in those folders (waiting-input/, backlog/, deleted_*, ...).
+//
+// For sessions started in a terminal, the process table (parents and their
+// executables) tells whether Herdr runs them; a click on one runs Herdr's own
+// command-line tools to show its terminal (herdr-core ls/get, Herdr do agent.focus).
 //
 // Writes nothing to those files. With "Answer from Cards" on (off by default), a
 // card's button presses the same button in the Claude app through macOS
@@ -156,6 +166,11 @@ struct LiveRecord: Equatable {
     let hostId: String?         // desktop session id; nil for sessions started in a terminal
     let cwd: String
     let cliSessionId: String?   // names the transcript file
+    /// The name is one Claude Code made up from the folder (like "myapp-3f"),
+    /// not one you gave it: the transcript's title is better.
+    var nameIsDerived = false
+    /// Started in a terminal Herdr runs: a click shows it there.
+    var inHerdr = false
     var isBusy: Bool { status == "busy" || status == "shell" }
     var isWaiting: Bool { status == "waiting" }
 }
@@ -183,6 +198,8 @@ struct DeskRecord: Equatable {
     var transcriptId: String? = nil
     /// When the session last came into view in the Claude app.
     var lastFocused: Date? = nil
+    /// Its id on claude.ai, for a session that works for a project's thread.
+    var threadWorker: String? = nil
 }
 
 // Lenient decoding: a field with an unexpected type is dropped, not fatal.
@@ -219,6 +236,17 @@ private struct RawParent: Decodable {
     }
 }
 
+private struct RawSpawn: Decodable {
+    var session: String?
+    var threadChild: Bool?
+    enum CodingKeys: String, CodingKey { case session = "ccrSessionId", threadChild = "projectThreadChild" }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        session = try? c.decodeIfPresent(String.self, forKey: .session)
+        threadChild = try? c.decodeIfPresent(Bool.self, forKey: .threadChild)
+    }
+}
+
 /// Only the named fields are decoded; the rest of the file (mostly connector
 /// configuration) is never turned into values and never stored.
 private struct RawDesk: Decodable {
@@ -240,12 +268,13 @@ private struct RawDesk: Decodable {
     var cliSessionId: String?
     var lastAssistantCliSessionId: String?
     var lastFocusedAt: Double?
+    var spawn: RawSpawn?
 
     enum CodingKeys: String, CodingKey {
         case sessionId, title, cwd, lastActivityAt, lastTurnEdgeAt, isArchived, lastAssistantUuid
         case summary = "postTurnSummary", summaryFor = "postTurnSummaryFor", wrapUp = "turnWrapUp"
         case lastTurnReport, parent = "spawnedFrom", error, errorAt, errorCategory
-        case cliSessionId, lastAssistantCliSessionId, lastFocusedAt
+        case cliSessionId, lastAssistantCliSessionId, lastFocusedAt, spawn = "remoteControlSpawn"
     }
 
     init(from decoder: Decoder) throws {
@@ -268,6 +297,7 @@ private struct RawDesk: Decodable {
         cliSessionId = try? c.decodeIfPresent(String.self, forKey: .cliSessionId)
         lastAssistantCliSessionId = try? c.decodeIfPresent(String.self, forKey: .lastAssistantCliSessionId)
         lastFocusedAt = try? c.decodeIfPresent(Double.self, forKey: .lastFocusedAt)
+        spawn = try? c.decodeIfPresent(RawSpawn.self, forKey: .spawn)
     }
 }
 
@@ -301,7 +331,8 @@ func parseDeskRecord(path: String, stamp: FileStamp) -> DeskRecord? {
         errorText: raw.error == nil ? nil
             : plainLine(raw.errorCategory?.replacingOccurrences(of: "_", with: " ") ?? raw.error, max: 120),
         transcriptId: [raw.lastAssistantCliSessionId, raw.cliSessionId].compactMap { $0 }.first(where: isTranscriptId),
-        lastFocused: dateFromMillis(raw.lastFocusedAt))
+        lastFocused: dateFromMillis(raw.lastFocusedAt),
+        threadWorker: raw.spawn?.threadChild == true ? raw.spawn?.session.map(sessionSuffix) : nil)
 }
 
 /// Kernel start time of a running process, nil if there is none.
@@ -347,6 +378,7 @@ func readLiveRecords(exited: Set<String>) -> (records: [Int32: LiveRecord], pres
         if !isSameProcess(pid: pid, recordStartedMs: startedMs) { continue }
         let cwd = o["cwd"] as? String ?? ""
         var title = plainLine(o["name"] as? String, max: 160) ?? ""
+        let derived = title.isEmpty || (o["nameSource"] as? String) == "derived"
         if title.isEmpty { title = (cwd as NSString).lastPathComponent }
         if title.isEmpty { title = "Session \(pid)" }
         let statusMs = (o["statusUpdatedAt"] as? Double) ?? (o["updatedAt"] as? Double) ?? startedMs
@@ -360,7 +392,8 @@ func readLiveRecords(exited: Set<String>) -> (records: [Int32: LiveRecord], pres
             hostId: host, cwd: cwd,
             cliSessionId: (o["sessionId"] as? String).flatMap { id in
                 id.allSatisfy { isASCIIAlnum($0) || $0 == "-" } && !id.isEmpty && id.count <= 64 ? id : nil
-            })
+            },
+            nameIsDerived: derived)
     }
     return (records, present)
 }
@@ -410,6 +443,27 @@ func describeTool(_ name: String, _ input: [String: Any]) -> String? {
         else { label = server.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ") }
         return "\(label): \(tool)"
     }
+}
+
+/// The title Claude Code gave a session (the one terminal tabs show), from the
+/// last 256 KB of its transcript. It writes it again every so often, so the
+/// latest one is near the end.
+func transcriptTitle(path: String) -> String? {
+    guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? handle.close() }
+    guard let size = try? handle.seekToEnd() else { return nil }
+    let window: UInt64 = 256 * 1024
+    let start = size > window ? size - window : 0
+    try? handle.seek(toOffset: start)
+    guard let data = try? handle.readToEnd(), !data.isEmpty else { return nil }
+    let marker = Array(#"{"type":"ai-title""#.utf8)
+    for raw in data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: true).reversed()
+    where raw.starts(with: marker) {
+        guard let o = (try? JSONSerialization.jsonObject(with: Data(raw))) as? [String: Any],
+              let title = plainLine(o["aiTitle"] as? String, max: 160) else { continue }
+        return title
+    }
+    return nil
 }
 
 /// What a running session is doing, read from the last 256 KB of its transcript.
@@ -765,10 +819,10 @@ enum Group: Int, Comparable {
 struct Row: Identifiable, Equatable {
     let id: String
     let group: Group
-    let title: String
+    var title: String
     var ask: String? = nil
     var detail: String? = nil
-    let context: String         // parent session title, or the folder
+    var context: String         // parent session title, or the folder
     let since: Date             // turn end, or when it started running
     var link: String? = nil     // desktop session id, when it can be opened
     var terminal = false
@@ -778,11 +832,12 @@ struct Row: Identifiable, Equatable {
     var seen: Date? = nil       // when it last came into view in the Claude app
     var tags: [String] = []     // your tags on it, kept by Limbo (SessionTags)
     var snoozedUntil: Date? = nil // snoozed by you until then (SessionSnoozes)
+    var hidden = false            // hidden by you until it next changes (SessionHides)
     var agent: RowSource? = nil   // the agent behind a thread another app runs (Orca's), for its icon
 
-    /// Tagged On hold, or snoozed: listed apart, not counted, no glow. A
-    /// running session still shows as running, and goes on hold when it stops.
-    var held: Bool { group != .running && (snoozedUntil != nil || tags.contains(SessionTags.onHold)) }
+    /// Tagged On hold, snoozed or hidden: listed apart, not counted, no glow.
+    /// A running session still shows as running, and goes on hold when it stops.
+    var held: Bool { group != .running && (snoozedUntil != nil || hidden || tags.contains(SessionTags.onHold)) }
 
     /// Snoozed: held until a time you picked, then back where it was.
     var snoozed: Bool { group != .running && snoozedUntil != nil }
@@ -824,7 +879,7 @@ let dataWindow: TimeInterval = 8 * 86400
 ///  7. terminal session (no desktop id), idle          -> Terminal
 func classify(desk: [DeskRecord], live: [Int32: LiveRecord], now: Date,
               activities: [Int32: Activity] = [:], cards: [String: TurnCard] = [:],
-              background: [Int32: Int] = [:]) -> [Row] {
+              background: [Int32: Int] = [:], titles: [Int32: String] = [:]) -> [Row] {
     var bySession: [String: DeskRecord] = [:]
     for d in desk {
         // The same session can sit under several account folders; keep the newest copy.
@@ -929,9 +984,10 @@ func classify(desk: [DeskRecord], live: [Int32: LiveRecord], now: Date,
     for l in terminalLive {
         let tasks = l.isBusy || l.isWaiting ? nil : background[l.pid]
         let group: Group = l.isBusy || tasks != nil ? .running : (l.isWaiting ? .yourTurn : .terminal)
-        rows.append(Row(id: "pid:\(l.pid)", group: group, title: l.name,
+        rows.append(Row(id: "pid:\(l.pid)", group: group, title: titles[l.pid] ?? l.name,
                         ask: l.isWaiting ? (l.waitingFor ?? "Waiting for your input") : nil,
-                        context: folderLabel(l.cwd), since: l.statusSince, terminal: true,
+                        context: folderLabel(l.cwd), since: l.statusSince,
+                        link: l.inHerdr ? herdrLinkPrefix + "\(l.pid)" : nil, terminal: true,
                         activity: l.isBusy ? activities[l.pid]?.text : tasks.map(backgroundPhrase),
                         lastOutput: l.isBusy ? activities[l.pid]?.lastOutput : nil))
     }
@@ -953,10 +1009,16 @@ struct Board {
     var terminal: [Row] = []
     var onHold: [Row] = []
     var snoozed: [Row] = []
+    /// Hidden until they next change: only the menu bar panel lists them.
+    var hidden: [Row] = []
 
     init(rows: [Row], now: Date) {
         for r in rows {
             let age = now.timeIntervalSince(r.since)
+            if r.hidden && r.group != .running {
+                if age <= Board.window { hidden.append(r) }
+                continue
+            }
             if r.snoozed {
                 snoozed.append(r)
                 continue
@@ -981,6 +1043,7 @@ struct Board {
     var isEmpty: Bool {
         yourTurn.isEmpty && older.isEmpty && running.isEmpty && justFinished.isEmpty
             && review.isEmpty && done.isEmpty && terminal.isEmpty && onHold.isEmpty && snoozed.isEmpty
+            && hidden.isEmpty
     }
 }
 
@@ -1127,11 +1190,69 @@ struct SessionSnoozes: Equatable {
         return byId.count != before
     }
 
-    /// What can be snoozed: a Claude app session that counts or asks you
-    /// something (needs you, to review, just finished), and isn't on hold.
+    /// What can be snoozed: a Claude app session that isn't running (needs
+    /// you, to review, or finished), and isn't on hold or hidden.
     static func snoozable(_ row: Row) -> Bool {
-        guard SessionTags.taggable(row), row.group != .running, !row.held else { return false }
-        return row.group == .yourTurn || row.group == .review || row.group == .justFinished || row.card?.ask != nil
+        SessionTags.taggable(row) && row.group != .running && row.group != .terminal && !row.held
+    }
+}
+
+/// Sessions you hid until they next change: out of the keep-on-top window,
+/// the counts and the glow until the session runs again or ends a newer
+/// turn; the menu bar panel lists them under Hidden. Any app's session or
+/// thread can be hidden. Kept in Limbo's settings by id, with when you hid it.
+struct SessionHides: Equatable {
+    static let key = "sessionHides"
+
+    var byId: [String: Date] = [:]
+
+    static func load(_ defaults: UserDefaults = .standard) -> SessionHides {
+        let raw = defaults.dictionary(forKey: key) as? [String: Double] ?? [:]
+        return SessionHides(byId: raw.mapValues { Date(timeIntervalSince1970: $0) })
+    }
+
+    func save(_ defaults: UserDefaults = .standard) {
+        defaults.set(byId.mapValues(\.timeIntervalSince1970), forKey: Self.key)
+    }
+
+    mutating func hide(_ id: String, at: Date) { byId[id] = at }
+
+    mutating func show(_ id: String) { byId[id] = nil }
+
+    /// Ends the hides of sessions that changed since (running again, or a
+    /// newer turn), and ones hidden so long ago that their sessions have
+    /// left every list; true if any ended.
+    mutating func prune(_ rows: [Row], now: Date) -> Bool {
+        let before = byId.count
+        for row in rows where byId[row.id].map({ row.group == .running || row.since > $0 }) ?? false {
+            byId[row.id] = nil
+        }
+        byId = byId.filter { now.timeIntervalSince($0.value) <= Board.window + 86400 }
+        return byId.count != before
+    }
+
+    /// The rows, with the hidden ones marked.
+    func apply(to rows: [Row]) -> [Row] {
+        guard !byId.isEmpty else { return rows }
+        return rows.map { row in
+            guard let at = byId[row.id], row.group != .running, row.since <= at else { return row }
+            var hidden = row
+            hidden.hidden = true
+            return hidden
+        }
+    }
+
+    /// Drops the hides of these sessions (archived in the Claude app); true if any went.
+    mutating func forget(_ ids: Set<String>) -> Bool {
+        let before = byId.count
+        for id in ids { byId[id] = nil }
+        return byId.count != before
+    }
+
+    /// What can be hidden: any app's session or thread that isn't running,
+    /// isn't in a terminal list, and isn't already snoozed or hidden.
+    static func hideable(_ row: Row) -> Bool {
+        row.group != .running && row.group != .terminal && !row.hidden && !row.snoozed
     }
 }
 
@@ -1346,10 +1467,11 @@ func codexRow(id: String, name: String?, cwd: String?, scan: RolloutScan) -> Row
 }
 
 /// The app a row's session or thread is in.
-enum RowSource { case claude, chatGPT, cursor, antigravity, orca }
+enum RowSource { case claude, project, chatGPT, cursor, antigravity, orca, herdr }
 
 extension Row {
     var source: RowSource {
+        if id.hasPrefix("project:") { return .project }
         if id.hasPrefix("codex:") { return .chatGPT }
         if id.hasPrefix("cursor:") { return .cursor }
         if id.hasPrefix("agy:") { return .antigravity }
@@ -1357,23 +1479,29 @@ extension Row {
         return .claude
     }
 
-    /// A thread in ChatGPT, Cursor, Antigravity or Orca: listed, never
+    /// A thread in ChatGPT, Cursor, Antigravity, Orca or a Claude project: listed, never
     /// counted in the menu bar, never tagged or snoozed.
     var fromOtherApp: Bool { source != .claude }
+
+    /// A project thread starts and ends no glow: its state is only as of the
+    /// last time the Claude app read it.
+    var startsGlow: Bool { source != .project }
 
     /// The app a click goes to, from the link. Usually the row's own app;
     /// a Claude session that Orca runs goes to Orca.
     var linkApp: RowSource? {
         guard let link else { return nil }
         if isSessionId(link) { return .claude }
+        if link.hasPrefix(projectLinkPrefix) { return .project }
         if link.hasPrefix("codex://threads/") { return .chatGPT }
         if link.hasPrefix(cursorLinkPrefix) { return .cursor }
         if link.hasPrefix(antigravityLinkPrefix) { return .antigravity }
         if link.hasPrefix(orcaLinkPrefix) { return .orca }
+        if link.hasPrefix(herdrLinkPrefix) { return .herdr }
         return nil
     }
 
-    /// Where a click goes: the session in Claude, the thread in ChatGPT, or
+    /// Where a click goes: the session in Claude, a thread's project in Claude, the thread in ChatGPT, or
     /// Cursor, Antigravity or Orca itself. Cursor has no link to one of its
     /// own threads (its /agent link finds only cloud agents, and shows an
     /// error otherwise); Antigravity's are its window's own, unpublished;
@@ -1382,8 +1510,12 @@ extension Row {
         guard let link, let app = linkApp else { return nil }
         switch app {
         case .claude: return URL(string: "claude://claude.ai/epitaxy/\(link)")
+        case .project:
+            let project = String(link.dropFirst(projectLinkPrefix.count))
+            return isProjectId(project, "chan_") ? URL(string: "claude://claude.ai/epitaxy/project/\(project)") : nil
         case .chatGPT: return URL(string: link)
-        case .cursor, .antigravity, .orca: return NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleId)
+        case .cursor, .antigravity, .orca, .herdr:
+            return NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleId)
         }
     }
 
@@ -1394,11 +1526,13 @@ extension Row {
     /// Antigravity's…), else the app's it's in.
     var iconSource: RowSource { agent ?? source }
 
-    /// The app comes forward, not the thread: Cursor, Antigravity and Orca.
-    var opensAppOnly: Bool { [.cursor, .antigravity, .orca].contains(linkApp ?? source) }
+    /// The app comes forward, not the thread: Cursor, Antigravity and Orca
+    /// (and Herdr, with the session's terminal shown).
+    var opensAppOnly: Bool { [.cursor, .antigravity, .orca, .herdr].contains(linkApp ?? source) }
 
     /// What a click does, for menus: "Open in Claude", or "Switch to Orca".
     var openLabel: String {
+        if linkApp == .project { return "Open Project in Claude" }
         let app = (linkApp ?? source).name
         return opensAppOnly ? "Switch to \(app)" : "Open in \(app)"
     }
@@ -1407,6 +1541,7 @@ extension Row {
     /// nothing for Claude's own sessions.
     var spokenApp: String {
         guard fromOtherApp else { return "" }
+        if source == .project { return ", in a Claude project" }
         if let agent, agent != source { return ", \(agent.name) in \(appName)" }
         return ", in \(appName)"
     }
@@ -1415,22 +1550,24 @@ extension Row {
 extension RowSource {
     var name: String {
         switch self {
-        case .claude: return "Claude"
+        case .claude, .project: return "Claude"
         case .chatGPT: return "ChatGPT"
         case .cursor: return "Cursor"
         case .antigravity: return "Antigravity"
         case .orca: return "Orca"
+        case .herdr: return "Herdr"
         }
     }
 
     /// The app's bundle id: where its icon comes from.
     var bundleId: String {
         switch self {
-        case .claude: return "com.anthropic.claudefordesktop"
+        case .claude, .project: return "com.anthropic.claudefordesktop"
         case .chatGPT: return "com.openai.codex"
         case .cursor: return cursorBundleId
         case .antigravity: return antigravityBundleId
         case .orca: return orcaBundleId
+        case .herdr: return herdrBundleId
         }
     }
 }
@@ -1453,6 +1590,132 @@ func appIcon(_ source: RowSource) -> NSImage? {
 func executablePath(_ pid: pid_t) -> String {
     var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
     return proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
+}
+
+/// A process's parent, or nil for launchd or a process that's gone.
+func parentPid(_ pid: pid_t) -> pid_t? {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+    let parent = info.kp_eproc.e_ppid
+    return parent > 1 ? parent : nil
+}
+
+// MARK: - Herdr
+
+/// Herdr, a terminal app. A Claude session started in one of its terminals is
+/// Claude's own terminal session; a click shows that terminal in Herdr.
+let herdrBundleId = "dev.herdr.app"
+/// A terminal session Herdr runs: "herdr-pid:<pid>". Not openable as is (see Row.openURL).
+let herdrLinkPrefix = "herdr-pid:"
+
+/// The herdr-core process (Herdr's terminal server) a session runs under:
+/// its executable, and the session's process with its ancestors below it,
+/// nearest first. nil if Herdr doesn't run it. Process-table reads only.
+func herdrCore(running pid: pid_t, parent: (pid_t) -> pid_t? = parentPid,
+               path: (pid_t) -> String = executablePath) -> (core: String, chain: [pid_t])? {
+    var chain: [pid_t] = []
+    var next: pid_t? = pid
+    while let current = next, chain.count < 16 {
+        let exe = path(current)
+        if (exe as NSString).lastPathComponent == "herdr-core" { return (exe, chain) }
+        chain.append(current)
+        next = parent(current)
+    }
+    return nil
+}
+
+/// A Herdr terminal's address, like "t7".
+func isHerdrAddress(_ s: String) -> Bool {
+    !s.isEmpty && s.count <= 64 && s.allSatisfy { isASCIIAlnum($0) || "/-_.".contains($0) }
+}
+
+/// Whether a terminal, as `herdr-core get --json` describes it, runs the
+/// session whose process chain this is: its shell or the program in front.
+func herdrTerminalRuns(_ terminal: [String: Any], chain: [pid_t]) -> Bool {
+    let pids = Set(chain.map(Int.init))
+    let front = (terminal["foreground"] as? [String: Any])?["pid"] as? Int
+    return [terminal["pid"] as? Int, front].contains { $0.map(pids.contains) ?? false }
+}
+
+enum Herdr {
+    static var appURL: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: herdrBundleId) }
+
+    /// Shows a session's terminal in Herdr's window, then brings Herdr
+    /// forward. Runs Herdr's own command-line tools, which answer in a few
+    /// milliseconds and change only what its window shows. If they can't
+    /// find the terminal, Herdr just comes forward.
+    static func show(pid: pid_t) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let found = herdrCore(running: pid), let address = terminal(core: found.core, chain: found.chain),
+               let app = appURL, let cli = Bundle(url: app)?.executableURL {
+                _ = run(cli.path, ["do", "agent.focus", "--terminal", address])
+            }
+            DispatchQueue.main.async { if let app = appURL { NSWorkspace.shared.open(app) } }
+        }
+    }
+
+    /// The address of the terminal running the session, asked of herdr-core.
+    static func terminal(core: String, chain: [pid_t]) -> String? {
+        guard let data = run(core, ["ls", "--json"]),
+              let list = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["terminals"] as? [[String: Any]]
+        else { return nil }
+        for item in list {
+            guard let address = item["address"] as? String, isHerdrAddress(address),
+                  let data = run(core, ["get", address, "--json"]),
+                  let terminal = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  herdrTerminalRuns(terminal, chain: chain)
+            else { continue }
+            return address
+        }
+        return nil
+    }
+
+    /// A command's output, nil if it fails or takes over 3 s.
+    private static func run(_ path: String, _ arguments: [String]) -> Data? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { if process.isRunning { process.terminate() } }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return process.terminationStatus == 0 ? data : nil
+    }
+}
+
+/// Opens a row where it lives: the session in Claude, the thread in ChatGPT,
+/// the app for Cursor, Antigravity and Orca, the terminal in Herdr.
+func openRow(_ row: Row) {
+    if row.linkApp == .herdr, let link = row.link, let pid = pid_t(link.dropFirst(herdrLinkPrefix.count)) {
+        Herdr.show(pid: pid)
+        return
+    }
+    guard let url = row.openURL else { return }
+    NSWorkspace.shared.open(url)
+}
+
+/// The files a process holds open, of those `keep` wants.
+func heldFiles(_ pid: pid_t, where keep: (String) -> Bool) -> Set<String> {
+    let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+    guard bytes > 0 else { return [] }
+    var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(bytes) / MemoryLayout<proc_fdinfo>.stride)
+    let got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, bytes)
+    guard got > 0 else { return [] }
+    var paths = Set<String>()
+    for fd in fds.prefix(Int(got) / MemoryLayout<proc_fdinfo>.stride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+        var info = vnode_fdinfowithpath()
+        let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+        guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else { continue }
+        let path = withUnsafeBytes(of: &info.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        if keep(path) { paths.insert(path) }
+    }
+    return paths
 }
 
 /// Reads the ChatGPT app's Codex threads, on the engine's queue, on the
@@ -1555,20 +1818,7 @@ final class CodexWatcher {
 
     /// The rollout files a process holds open.
     static func heldRollouts(_ pid: pid_t) -> Set<String> {
-        let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard bytes > 0 else { return [] }
-        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(bytes) / MemoryLayout<proc_fdinfo>.stride)
-        let got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, bytes)
-        guard got > 0 else { return [] }
-        var paths = Set<String>()
-        for fd in fds.prefix(Int(got) / MemoryLayout<proc_fdinfo>.stride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
-            var info = vnode_fdinfowithpath()
-            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
-            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else { continue }
-            let path = withUnsafeBytes(of: &info.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            if path.contains("/.codex/sessions/"), path.hasSuffix(".jsonl") { paths.insert(path) }
-        }
-        return paths
+        heldFiles(pid) { $0.contains("/.codex/sessions/") && $0.hasSuffix(".jsonl") }
     }
 
     /// Thread names: the last name each id got in session_index.jsonl. Read
@@ -1706,6 +1956,8 @@ final class AppThreadsWatcher {
     private let read: (_ now: Date, _ appStarted: Date) -> [Row]?
     /// More files or folders whose change means read again (Antigravity's notes).
     private let watched: () -> [String]
+    /// Read again though none of them changed (a bot's swarm agents at work).
+    private let again: (_ now: Date) -> Bool
     private var app: (pid: pid_t, started: Date)?
     private var lookedForApp = Date.distantPast
     private var stamp: [FileStamp?]?
@@ -1714,10 +1966,12 @@ final class AppThreadsWatcher {
     private(set) var reads = 0
 
     init(executableSuffix: String, database: String, watched: @escaping () -> [String] = { [] },
+         again: @escaping (_ now: Date) -> Bool = { _ in false },
          read: @escaping (_ now: Date, _ appStarted: Date) -> [Row]?) {
         self.executableSuffix = executableSuffix
         self.database = database
         self.watched = watched
+        self.again = again
         self.read = read
     }
 
@@ -1750,12 +2004,14 @@ final class AppThreadsWatcher {
     /// a bot's chats with the bot's name. `adopted` gets the Orca thread for
     /// each agent's own id, so a Claude session Orca runs is listed once.
     /// The folder workspaces' names are read again only when Orca's profile
-    /// changed.
+    /// changed. An Antigravity thread keeps running while its swarm agents
+    /// work, which Orca's record of it doesn't say.
     static func orca(adopted: AdoptedIds) -> AppThreadsWatcher {
         final class Folders { var stamp: [FileStamp?]?; var names: [String: (name: String, bot: Bool)] = [:] }
         let folders = Folders()
+        let swarm = SwarmAgents()
         return AppThreadsWatcher(executableSuffix: ".app/Contents/MacOS/Orca", database: orcaDatabase,
-                                 watched: { [orcaWorktrees] }) { _, _ in
+                                 watched: { [orcaWorktrees] + swarm.watched }, again: { swarm.again(now: $0) }) { now, _ in
             guard var threads = readOrcaThreads(database: orcaDatabase) else { return nil }
             let names = orcaWorktreeNames(readFile(orcaWorktrees, limit: 1 << 20))
             let profile = orcaProfile
@@ -1764,11 +2020,16 @@ final class AppThreadsWatcher {
                 folders.names = readOrcaFolderWorkspaces(database: profile)
                 folders.stamp = stamp
             }
+            let work = threads.contains { $0.agent == "antigravity" } ? swarm.work(now: now) : swarm.clear()
             for index in threads.indices {
                 let workspace = threads[index].workspace
                 threads[index].worktree = names[workspace]
                 if workspace.hasPrefix("folder:"), let folder = folders.names[String(workspace.dropFirst(7))] {
                     if folder.bot { threads[index].bot = folder.name } else { threads[index].worktree = folder.name }
+                }
+                if threads[index].agent == "antigravity" {
+                    threads[index].swarm = threads[index].nativeId.flatMap { work[$0] }
+                    threads[index].swarmSince = swarm.began(threads[index], now: now)
                 }
             }
             adopted.threads = Dictionary(threads.compactMap { t in t.nativeId.map { ($0, t.id) } }, uniquingKeysWith: { a, _ in a })
@@ -1781,19 +2042,33 @@ final class AppThreadsWatcher {
     /// Antigravity's: its list of conversations, less the ones you archived,
     /// which it marks only in each conversation's note. The notes of the
     /// conversations listed, and their folder, are watched too, so an
-    /// archive shows within a tick.
+    /// archive shows within a tick. The list says when a conversation last
+    /// changed only now and then (an hour can pass mid-run), so a running
+    /// one's own database is stat'ed, and watched, for when it last wrote.
     static func antigravity() -> AppThreadsWatcher {
-        final class Listed { var ids: [String] = [] }
+        final class Listed { var ids: [String] = []; var running: [String] = [] }
         let listed = Listed()
         return AppThreadsWatcher(executableSuffix: ".app/Contents/MacOS/Antigravity", database: antigravityDatabase,
-                                 watched: { [antigravityNotes] + listed.ids.map { antigravityNotePath($0) } }) { now, started in
-            guard let conversations = readAntigravityConversations(database: antigravityDatabase,
+                                 watched: {
+                                     [antigravityNotes] + listed.ids.map { antigravityNotePath($0) }
+                                         + listed.running.flatMap { [antigravityConversationPath($0), antigravityConversationPath($0) + "-wal"] }
+                                 }) { now, started in
+            guard var conversations = readAntigravityConversations(database: antigravityDatabase,
                                                                    since: now.addingTimeInterval(-Board.window))
             else { return nil }
             listed.ids = conversations.map(\.id)
+            for index in conversations.indices where conversations[index].busy {
+                conversations[index].written = conversationWritten(antigravityConversationPath(conversations[index].id))
+            }
+            listed.running = conversations.filter(\.busy).map(\.id)
             return conversations.filter { !antigravityArchived(note: readFile(antigravityNotePath($0.id), limit: 64 << 10)) }
                 .compactMap { antigravityRow($0, appStarted: started) }
         }
+    }
+
+    /// An Antigravity conversation's own database: its steps.
+    static func antigravityConversationPath(_ id: String) -> String {
+        Paths.home.appendingPathComponent(".gemini/antigravity/conversations/\(id).db").path
     }
 
     /// One tick; true if the rows changed.
@@ -1808,7 +2083,7 @@ final class AppThreadsWatcher {
         }
         guard let app else { return clear() }
         let current = ([database, database + "-wal"] + watched()).map(pathStamp)
-        guard current != stamp else { return false }
+        guard current != stamp || again(now) else { return false }
         guard let read = read(now, app.started) else {
             // Read again on the next tick: a read can fail while the app writes.
             stamp = nil
@@ -1955,6 +2230,8 @@ struct OrcaThread: Equatable {
     var outcome: String = ""   // success, failure, cancellation…
     var lastActivity: Date?    // journal_chat_state.last_activity_at
     var nativeId: String?      // the agent's own id for it
+    var swarm: SwarmWork? = nil // Antigravity's: its own agents at work on it
+    var swarmSince: Date? = nil // when they began working on their own, the turn settled
 }
 
 /// The app whose icon an Orca agent shows: Claude's, ChatGPT's for Codex,
@@ -1980,8 +2257,9 @@ func orcaAgentName(_ agent: String) -> String {
     }
 }
 
-/// An Orca thread as a row: running while its turn is open, else finished
-/// ("Failed" or "Stopped" when it ended so). One never used is left out.
+/// An Orca thread as a row: running while its turn is open, or its swarm
+/// agents work, else finished ("Failed" or "Stopped" when it ended so). One
+/// never used is left out.
 func orcaRow(_ t: OrcaThread) -> Row? {
     guard let turnAt = t.turnAt else { return nil }
     let id = "orca:\(t.id)", link = orcaLinkPrefix + t.id
@@ -1996,11 +2274,12 @@ func orcaRow(_ t: OrcaThread) -> Row? {
     // agent with no icon of its own is named.
     let agent = orcaAgentIcon(t.agent)
     let context = [place, agent == nil ? "\(orcaAgentName(t.agent)) in Orca" : "Orca"].compactMap { $0 }.joined(separator: " · ")
-    if t.turnOpen {
+    if t.turnOpen || t.swarm != nil {
         // Whole minutes, as the others: the quiet check needs no more.
-        let written = t.lastActivity.map { Date(timeIntervalSince1970: ($0.timeIntervalSince1970 / 60).rounded(.down) * 60) }
-        return Row(id: id, group: .running, title: title, context: context, since: turnAt, link: link, lastOutput: written,
-                   agent: agent)
+        let written = [t.lastActivity, t.swarm?.lastWrite].compactMap { $0 }.max()
+            .map { Date(timeIntervalSince1970: ($0.timeIntervalSince1970 / 60).rounded(.down) * 60) }
+        return Row(id: id, group: .running, title: title, context: context, since: t.turnOpen ? turnAt : t.swarmSince ?? turnAt,
+                   link: link, activity: t.swarm.flatMap { swarmActivity($0.agents) }, lastOutput: written, agent: agent)
     }
     let detail = t.outcome == "failure" ? "Failed" : t.outcome == "cancellation" ? "Stopped" : nil
     return Row(id: id, group: .done, title: title, detail: detail, context: context, since: turnAt, link: link, agent: agent)
@@ -2047,6 +2326,218 @@ func readOrcaThreads(database path: String) -> [OrcaThread]? {
     }
 }
 
+// MARK: - Antigravity swarm agents
+
+/// One conversation of Antigravity's command-line agent (`agy`), which Orca
+/// runs its Antigravity threads and bots with: one of yours, or a swarm
+/// agent's, which another conversation started.
+struct AgyRun: Equatable {
+    let id: String
+    var name = ""           // agent_name: what the conversation that started it calls it
+    var parent = ""         // parent_conversation_id: none for yours
+    var turn = false        // its status: running, busy or canceling
+    var background = false  // not_fully_idle: between steps, with a command or a timer still going
+    var killed = false
+
+    /// Works, by its own record: an agent waiting on its command still does.
+    var works: Bool { !killed && (turn || (background && !parent.isEmpty)) }
+}
+
+/// What works under one of your conversations.
+struct SwarmWork: Equatable {
+    var agents: [String] = []  // the swarm agents at work, by name
+    var lastWrite: Date?       // when any of them, or the conversation itself, last wrote
+}
+
+/// What works now, under each of your conversations: its own turn, and the
+/// swarm agents it, or one of them, started. One cut short leaves its record
+/// saying it runs, so a run counts only while an `agy` process holds its
+/// conversation open (`held`: since when that process has run) and only once
+/// that process has written it: a new `agy` opens the old ones too.
+func swarmWork(_ runs: [AgyRun], held: [String: Date], written: (String) -> Date?) -> [String: SwarmWork] {
+    let parents = Dictionary(runs.map { ($0.id, $0.parent) }, uniquingKeysWith: { a, _ in a })
+    var work: [String: SwarmWork] = [:]
+    for run in runs where run.works {
+        guard let started = held[run.id], let write = written(run.id), write >= started else { continue }
+        var root = run.id
+        for _ in 0..<16 {
+            guard let parent = parents[root], !parent.isEmpty else { break }
+            root = parent
+        }
+        var mine = work[root] ?? SwarmWork()
+        if !run.parent.isEmpty { mine.agents.append(run.name) }
+        mine.lastWrite = max(mine.lastWrite ?? write, write)
+        work[root] = mine
+    }
+    for root in work.keys { work[root]?.agents.sort() }
+    return work
+}
+
+/// "lint-check and test-runner working", "a, b, c and 2 more working". One
+/// called "self" is a copy of the conversation that started it: counted, not named.
+func swarmActivity(_ agents: [String]) -> String? {
+    guard !agents.isEmpty else { return nil }
+    let names = agents.map { plainLine($0, max: 40) ?? "" }.filter { !$0.isEmpty && $0 != "self" }.prefix(3)
+    let rest = agents.count - names.count
+    guard let last = names.last else { return rest == 1 ? "1 agent working" : "\(rest) agents working" }
+    if rest > 0 { return names.joined(separator: ", ") + " and \(rest) more working" }
+    return (names.count == 1 ? last : names.dropLast().joined(separator: ", ") + " and " + last) + " working"
+}
+
+/// The swarm agents' conversations, and any of yours that runs, from the
+/// command-line agent's own list of conversations. Opened as Antigravity's
+/// is (readAntigravityConversations). nil on any error.
+func readAgyRuns(database path: String) -> [AgyRun]? {
+    guard FileManager.default.fileExists(atPath: path) else { return [] }
+    let escaped = path.replacingOccurrences(of: "%", with: "%25").replacingOccurrences(of: "?", with: "%3f")
+        .replacingOccurrences(of: "#", with: "%23")
+    return queryAgyRuns("file:\(escaped)") ?? queryAgyRuns("file:\(escaped)?immutable=1")
+}
+
+private func queryAgyRuns(_ uri: String) -> [AgyRun]? {
+    var db: OpaquePointer?
+    guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+          let db else {
+        sqlite3_close(db)
+        return nil
+    }
+    defer { sqlite3_close(db) }
+    sqlite3_busy_timeout(db, 20)
+    let sql = """
+        SELECT conversation_id, agent_name, parent_conversation_id, not_fully_idle, killed,
+               status IN ('CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_BUSY', 'CASCADE_RUN_STATUS_CANCELING') AS turn
+        FROM conversation_summaries
+        WHERE parent_conversation_id != '' OR turn
+        ORDER BY last_modified_time DESC LIMIT 500
+        """
+    var statement: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
+    defer { sqlite3_finalize(statement) }
+    func text(_ column: Int32) -> String { sqlite3_column_text(statement, column).map { String(cString: $0) } ?? "" }
+    var runs: [AgyRun] = []
+    while true {
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return runs }
+        guard step == SQLITE_ROW else { return nil }
+        runs.append(AgyRun(id: text(0), name: text(1), parent: text(2), turn: sqlite3_column_int(statement, 5) != 0,
+                           background: sqlite3_column_int(statement, 3) != 0, killed: sqlite3_column_int(statement, 4) != 0))
+    }
+}
+
+/// Reads what the swarm agents of Orca's Antigravity threads do, with Orca's
+/// list: the command-line agent's list of conversations, and, while that says
+/// one works, which conversations an `agy` process holds open and when those
+/// were last written (stats). It looks for `agy` every 30 s then, or every
+/// 10 s while one that works isn't held by those it knows.
+final class SwarmAgents {
+    private var processes: [(pid: pid_t, started: Date)] = []
+    private var lookedForProcesses = Date.distantPast
+    private var last: [String: SwarmWork] = [:]
+    private var lastRead = Date.distantPast
+    private var failures = 0
+    /// The list, its log, and the conversations at work.
+    private(set) var watched: [String] = []
+    private var starts: [String: Date] = [:]
+    private var resting = Set<String>()
+
+    static let folder = Paths.home.appendingPathComponent(".gemini/antigravity-cli").path
+    static let database = folder + "/conversation_summaries.db"
+
+    static func conversation(_ id: String) -> String { folder + "/conversations/\(id).db" }
+
+    /// What works under each of your conversations. After a failed read, what
+    /// the last one said, for a few tries.
+    func work(now: Date) -> [String: SwarmWork] {
+        lastRead = now
+        watched = [Self.database, Self.database + "-wal"]
+        guard let runs = readAgyRuns(database: Self.database) else {
+            failures += 1
+            if failures > 5 { last = [:] }
+            return last
+        }
+        failures = 0
+        let working = runs.filter(\.works)
+        guard !working.isEmpty else {
+            last = [:]
+            return last
+        }
+        var held = heldConversations()
+        let unheld = working.contains { held[$0.id] == nil }
+        if now.timeIntervalSince(lookedForProcesses) >= (unheld ? 10 : 30) {
+            lookedForProcesses = now
+            processes = Self.findAgy()
+            held = heldConversations()
+        }
+        last = swarmWork(runs, held: held) { conversationWritten(Self.conversation($0)) }
+        watched += working.filter { held[$0.id] != nil }
+            .flatMap { [Self.conversation($0.id), Self.conversation($0.id) + "-wal"] }
+        return last
+    }
+
+    /// No Antigravity thread is open in Orca: nothing to read.
+    func clear() -> [String: SwarmWork] {
+        watched = []
+        last = [:]
+        failures = 0
+        return last
+    }
+
+    /// A read failed, or agents work: one cut short changes no file, so look
+    /// every 10 s.
+    func again(now: Date) -> Bool {
+        (1...5).contains(failures) || (!last.isEmpty && now.timeIntervalSince(lastRead) >= 10)
+    }
+
+    /// When a thread's agents began working on their own: when its turn
+    /// settled, if they were at work by then, else when Limbo saw them start.
+    /// nil while its turn is open, or nothing works.
+    func began(_ thread: OrcaThread, now: Date) -> Date? {
+        guard thread.swarm != nil, !thread.turnOpen else {
+            starts[thread.id] = nil
+            if thread.turnOpen { resting.remove(thread.id) } else { resting.insert(thread.id) }
+            return nil
+        }
+        let start = starts[thread.id] ?? (resting.contains(thread.id) ? now : thread.turnAt ?? now)
+        starts[thread.id] = start
+        return start
+    }
+
+    /// The conversations `agy` processes hold open, each with when the
+    /// (first) process that holds it started.
+    private func heldConversations() -> [String: Date] {
+        var held: [String: Date] = [:]
+        for (pid, started) in processes {
+            for path in heldFiles(pid, where: { $0.contains("/.gemini/antigravity-cli/conversations/") && $0.hasSuffix(".db") }) {
+                let id = String((path as NSString).lastPathComponent.dropLast(3))
+                held[id] = min(held[id] ?? started, started)
+            }
+        }
+        return held
+    }
+
+    /// The `agy` processes, and when each started.
+    static func findAgy() -> [(pid: pid_t, started: Date)] {
+        var pids = [pid_t](repeating: 0, count: 4096)
+        let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
+        guard count > 0 else { return [] }
+        return pids.prefix(min(count, pids.count)).compactMap { pid in
+            guard pid > 0, executablePath(pid).hasSuffix("/agy") else { return nil }
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+            let started = TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000
+            return (pid, Date(timeIntervalSince1970: started))
+        }
+    }
+}
+
+/// When a conversation's database was last written: the file, or its log once
+/// that holds something (opening it makes an empty one).
+func conversationWritten(_ database: String) -> Date? {
+    let log = pathStamp(database + "-wal").flatMap { $0.size > 0 ? $0.mtime : nil }
+    return [pathStamp(database)?.mtime, log].compactMap { $0 }.max().map { Date(timeIntervalSince1970: $0) }
+}
+
 // MARK: - Antigravity conversations
 
 /// Antigravity's bundle id: a click on one of its conversations brings it forward.
@@ -2066,6 +2557,12 @@ struct AntigravityConversation: Equatable {
     var lastInput: Date?      // last_user_input_time: your last message
     var status: String        // CASCADE_RUN_STATUS_IDLE, _RUNNING, _BUSY, _CANCELING
     var killed = false
+    var written: Date? = nil  // a running one's: when its own database was last written
+
+    /// Running, by the list: busy or canceling.
+    var busy: Bool {
+        ["CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING"].contains(status)
+    }
 }
 
 /// Antigravity's times: "2026-11-21 07:18:46.384063+00:00".
@@ -2120,17 +2617,18 @@ func antigravityArchived(note: Data?) -> Bool {
 
 /// An Antigravity conversation as a row: running, or finished. A run whose
 /// last change came before this Antigravity started was cut short, so it
-/// counts as finished.
+/// counts as finished. Its last change is the newer of the list's and its own
+/// database's: the list can lag a run by an hour.
 func antigravityRow(_ c: AntigravityConversation, appStarted: Date?) -> Row? {
     let id = "agy:\(c.id)", link = antigravityLinkPrefix + c.id
     let title = [c.title, c.preview].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
         ?? "Antigravity conversation"
     let context = antigravityFolder(c.workspaces).map(folderLabel) ?? "Antigravity"
-    let busy = ["CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY", "CASCADE_RUN_STATUS_CANCELING"].contains(c.status)
-    let current = appStarted.map { c.modified >= $0.addingTimeInterval(-60) } ?? true
-    if busy && !c.killed && current {
+    let changed = max(c.modified, c.written ?? c.modified)
+    let current = appStarted.map { changed >= $0.addingTimeInterval(-60) } ?? true
+    if c.busy && !c.killed && current {
         // Whole minutes, as the others: the quiet check needs no more.
-        let written = Date(timeIntervalSince1970: (c.modified.timeIntervalSince1970 / 60).rounded(.down) * 60)
+        let written = Date(timeIntervalSince1970: (changed.timeIntervalSince1970 / 60).rounded(.down) * 60)
         return Row(id: id, group: .running, title: title, context: context, since: c.lastInput ?? c.modified, link: link,
                    lastOutput: written)
     }
@@ -2139,7 +2637,7 @@ func antigravityRow(_ c: AntigravityConversation, appStarted: Date?) -> Row? {
 }
 
 /// Antigravity's recent conversations, newest first: not a subagent's, not
-/// run by its command-line agent (`agy`, which Orca runs too: Antigravity
+/// run by its command-line agent (`agy`, which Orca runs too: this list
 /// never marks those running, and Orca's own list has them), changed since
 /// `since`. Read-only, like Cursor's. While Antigravity has
 /// the database open, its write-ahead log is there and is read too; when it
@@ -2192,6 +2690,667 @@ private func queryAntigravity(_ uri: String, since: Date, limit: Int) -> [Antigr
     }
 }
 
+// MARK: - Reading Claude's web cache
+
+/// Bytes that end early, or aren't what they should be.
+struct BadBytes: Error {}
+
+/// Reads bytes in order; every read is checked against the end.
+struct ByteCursor {
+    let bytes: [UInt8]
+    var at: Int
+    let end: Int
+
+    init(_ bytes: [UInt8], from: Int = 0, to: Int? = nil) {
+        self.bytes = bytes
+        at = from
+        end = min(to ?? bytes.count, bytes.count)
+    }
+
+    var atEnd: Bool { at >= end }
+    var next: UInt8? { at < end ? bytes[at] : nil }
+
+    mutating func byte() throws -> UInt8 {
+        guard at < end else { throw BadBytes() }
+        defer { at += 1 }
+        return bytes[at]
+    }
+
+    mutating func take(_ count: Int) throws -> Range<Int> {
+        guard count >= 0, at <= end, count <= end - at else { throw BadBytes() }
+        defer { at += count }
+        return at..<(at + count)
+    }
+
+    mutating func varint() throws -> Int {
+        var result: UInt64 = 0
+        for shift in stride(from: UInt64(0), to: 63, by: 7) {
+            let b = try byte()
+            result |= UInt64(b & 0x7f) << shift
+            if b & 0x80 == 0 { return Int(result) }
+        }
+        throw BadBytes()
+    }
+
+    /// A little-endian number of up to eight bytes.
+    mutating func number(_ count: Int) throws -> UInt64 {
+        try take(count).reversed().reduce(0) { $0 << 8 | UInt64(bytes[$1]) }
+    }
+}
+
+let webCacheLimit = 32 << 20
+
+/// Snappy, the compression LevelDB and Chromium's web storage use.
+func snappyDecompress(_ bytes: [UInt8], from: Int = 0, to: Int? = nil) throws -> [UInt8] {
+    var c = ByteCursor(bytes, from: from, to: to)
+    let size = try c.varint()
+    guard size <= webCacheLimit else { throw BadBytes() }
+    var out: [UInt8] = []
+    out.reserveCapacity(size)
+    while !c.atEnd {
+        let tag = Int(try c.byte())
+        if tag & 3 == 0 {
+            var length = tag >> 2
+            if length >= 60 { length = Int(try c.number(length - 59)) }
+            out += bytes[try c.take(length + 1)]
+        } else {
+            let length: Int, offset: Int
+            switch tag & 3 {
+            case 1:
+                length = (tag >> 2 & 7) + 4
+                offset = (tag >> 5) << 8 | Int(try c.byte())
+            case 2:
+                length = (tag >> 2) + 1
+                offset = Int(try c.number(2))
+            default:
+                length = (tag >> 2) + 1
+                offset = Int(try c.number(4))
+            }
+            guard offset > 0, offset <= out.count else { throw BadBytes() }
+            for _ in 0..<length { out.append(out[out.count - offset]) }
+        }
+        guard out.count <= size else { throw BadBytes() }
+    }
+    guard out.count == size else { throw BadBytes() }
+    return out
+}
+
+/// LevelDB, the store under Chromium's web storage, read while its owner has
+/// it open: the files as they are, no lock taken. The owner can be writing
+/// or deleting one; what can't be read is left out.
+enum LevelDB {
+    struct Entry: Equatable {
+        let sequence: UInt64    // a new one each time the key is written
+        let value: [UInt8]
+    }
+
+    /// The keys `wanted` picks, each with its latest value.
+    static func entries(folder: String, wanted: (ArraySlice<UInt8>) -> Bool) -> [[UInt8]: Entry]? {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return nil }
+        var found: [[UInt8]: (sequence: UInt64, value: [UInt8]?)] = [:]
+        func add(_ key: ArraySlice<UInt8>, _ sequence: UInt64, _ value: ArraySlice<UInt8>?) {
+            guard wanted(key) else { return }
+            let key = Array(key)
+            if let old = found[key], old.sequence > sequence { return }
+            found[key] = (sequence, value.map(Array.init))
+        }
+        for name in names where name.hasSuffix(".log") || name.hasSuffix(".ldb") {
+            guard let data = readFile(folder + "/" + name, limit: webCacheLimit) else { continue }
+            let bytes = [UInt8](data)
+            if name.hasSuffix(".log") { try? readLog(bytes, add) } else { try? readTable(bytes, add) }
+        }
+        return found.compactMapValues { entry in entry.value.map { Entry(sequence: entry.sequence, value: $0) } }
+    }
+
+    /// A write-ahead log: 32 KB blocks of records, a write batch split over one or more.
+    static func readLog(_ bytes: [UInt8], _ add: (ArraySlice<UInt8>, UInt64, ArraySlice<UInt8>?) -> Void) throws {
+        var c = ByteCursor(bytes)
+        var partial: [UInt8] = []
+        while !c.atEnd {
+            let left = 32768 - c.at % 32768
+            if left < 7 { _ = try c.take(left); continue }
+            _ = try c.number(4)                               // checksum
+            let length = Int(try c.number(2)), type = try c.byte()
+            if length == 0 && type == 0 { _ = try c.take(left - 7); continue }
+            let data = try c.take(length)
+            switch type {
+            case 1: try? readBatch(Array(bytes[data]), add)
+            case 2: partial = Array(bytes[data])
+            case 3: partial += bytes[data]
+            case 4:
+                try? readBatch(partial + bytes[data], add)
+                partial = []
+            default: throw BadBytes()
+            }
+            guard partial.count <= webCacheLimit else { throw BadBytes() }
+        }
+    }
+
+    private static func readBatch(_ bytes: [UInt8], _ add: (ArraySlice<UInt8>, UInt64, ArraySlice<UInt8>?) -> Void) throws {
+        var c = ByteCursor(bytes)
+        let sequence = try c.number(8), count = try c.number(4)
+        for index in 0..<count {
+            let type = try c.byte()
+            let key = try c.take(try c.varint())
+            let value = type == 1 ? try c.take(try c.varint()) : nil
+            add(bytes[key], sequence + index, value.map { bytes[$0] })
+        }
+    }
+
+    /// A sorted table: data blocks, an index of them, and a footer.
+    static func readTable(_ bytes: [UInt8], _ add: (ArraySlice<UInt8>, UInt64, ArraySlice<UInt8>?) -> Void) throws {
+        guard bytes.count >= 48 else { throw BadBytes() }
+        var footer = ByteCursor(bytes, from: bytes.count - 48)
+        _ = try (footer.varint(), footer.varint())            // the metaindex block
+        func block(_ offset: Int, _ size: Int) throws -> [UInt8] {
+            var c = ByteCursor(bytes, from: min(offset, bytes.count))
+            let data = try c.take(size)
+            return try c.byte() == 1 ? snappyDecompress(bytes, from: data.lowerBound, to: data.upperBound) : Array(bytes[data])
+        }
+        func each(_ block: [UInt8], _ body: ([UInt8], Range<Int>) throws -> Void) throws {
+            guard block.count >= 4 else { throw BadBytes() }
+            var tail = ByteCursor(block, from: block.count - 4)
+            let restarts = Int(try tail.number(4))
+            var c = ByteCursor(block, to: block.count - 4 - 4 * restarts)
+            var key: [UInt8] = []
+            while !c.atEnd {
+                let shared = try c.varint(), rest = try c.varint(), size = try c.varint()
+                guard shared <= key.count else { throw BadBytes() }
+                key = Array(key[..<shared]) + block[try c.take(rest)]
+                try body(key, try c.take(size))
+            }
+        }
+        let index = try block(try footer.varint(), try footer.varint())
+        try each(index) { _, handle in
+            var c = ByteCursor(index, from: handle.lowerBound, to: handle.upperBound)
+            let data = try block(try c.varint(), try c.varint())
+            try each(data) { key, value in
+                guard key.count >= 8 else { throw BadBytes() }
+                var trailer = ByteCursor(key, from: key.count - 8)
+                let packed = try trailer.number(8)
+                add(key[..<(key.count - 8)], packed >> 8, packed & 0xff == 1 ? data[value] : nil)
+            }
+        }
+    }
+}
+
+/// A web page's stored value (V8's serialization), as dictionaries, arrays,
+/// strings, doubles and bools; anything else as NSNull. Values under `skip`
+/// keys are passed over.
+struct V8Reader {
+    private var c: ByteCursor
+    private let skip: Set<String>
+    private var objects: [Any] = []
+
+    /// A stored value, less the envelopes around it.
+    static func value(_ bytes: [UInt8], skip: Set<String> = []) throws -> Any {
+        var bytes = bytes
+        if bytes.starts(with: [0xff, 0x11, 0x02]) { bytes = try snappyDecompress(bytes, from: 3) }
+        var c = ByteCursor(bytes)
+        while c.next == 0xff {
+            _ = try c.byte()
+            _ = try c.varint()
+            if c.next == 0xfe { _ = try c.take(13) }
+        }
+        var reader = V8Reader(c: c, skip: skip)
+        return try reader.read(build: true, depth: 0)
+    }
+
+    private init(c: ByteCursor, skip: Set<String>) {
+        self.c = c
+        self.skip = skip
+    }
+
+    private mutating func tag() throws -> UInt8 {
+        while true {
+            let t = try c.byte()
+            if t == 0 { continue }                            // padding
+            if t == UInt8(ascii: "?") { _ = try c.varint(); continue }
+            return t
+        }
+    }
+
+    private mutating func peekTag() throws -> UInt8 {
+        while c.next == 0 { c.at += 1 }
+        guard let t = c.next else { throw BadBytes() }
+        return t
+    }
+
+    private mutating func text(_ count: Int, _ build: Bool, _ decode: (ArraySlice<UInt8>) -> String) throws -> Any {
+        let range = try c.take(count)
+        return build ? decode(c.bytes[range]) : NSNull()
+    }
+
+    private static func latin1(_ b: ArraySlice<UInt8>) -> String {
+        var s = String.UnicodeScalarView()
+        for byte in b { s.append(Unicode.Scalar(byte)) }
+        return String(s)
+    }
+
+    private static func utf16(_ b: ArraySlice<UInt8>) -> String {
+        let units = stride(from: b.startIndex, to: b.endIndex - 1, by: 2).map { UInt16(b[$0]) | UInt16(b[$0 + 1]) << 8 }
+        return String(decoding: units, as: UTF16.self)
+    }
+
+    private mutating func read(build: Bool, depth: Int) throws -> Any {
+        guard depth < 200 else { throw BadBytes() }
+        switch try tag() {
+        case UInt8(ascii: "\""): return try text(try c.varint(), build, Self.latin1)
+        case UInt8(ascii: "c"): return try text(try c.varint(), build, Self.utf16)
+        case UInt8(ascii: "S"): return try text(try c.varint(), build) { String(decoding: $0, as: UTF8.self) }
+        case UInt8(ascii: "N"): return Double(bitPattern: try c.number(8))
+        case UInt8(ascii: "I"):
+            let n = try c.varint()
+            return Double((n >> 1) ^ -(n & 1))
+        case UInt8(ascii: "U"): return Double(try c.varint())
+        case UInt8(ascii: "T"): return true
+        case UInt8(ascii: "F"): return false
+        case UInt8(ascii: "0"), UInt8(ascii: "_"), UInt8(ascii: "-"): return NSNull()
+        case UInt8(ascii: "Z"):
+            _ = try c.take(try c.varint() >> 1)
+            return NSNull()
+        case UInt8(ascii: "^"):
+            let id = try c.varint()
+            guard id < objects.count else { throw BadBytes() }
+            return objects[id]
+        case UInt8(ascii: "D"), UInt8(ascii: "n"):
+            objects.append(Double(bitPattern: try c.number(8)))
+            return objects[objects.count - 1]
+        case UInt8(ascii: "y"), UInt8(ascii: "x"):
+            objects.append(NSNull())
+            return NSNull()
+        case UInt8(ascii: "o"):
+            return try properties(until: UInt8(ascii: "{"), counts: 1, build: build, depth: depth)
+        case UInt8(ascii: "a"):
+            _ = try c.varint()
+            let items = try properties(until: UInt8(ascii: "@"), counts: 2, build: build, depth: depth) as? [String: Any] ?? [:]
+            return items.compactMap { key, value in Int(key).map { ($0, value) } }.sorted { $0.0 < $1.0 }.map(\.1)
+        case UInt8(ascii: "A"):
+            let count = try c.varint(), id = objects.count
+            guard count <= c.end else { throw BadBytes() }
+            objects.append(NSNull())
+            var items: [Any] = []
+            for _ in 0..<count {
+                let item = try read(build: build, depth: depth + 1)
+                if build { items.append(item) }
+            }
+            while try peekTag() != UInt8(ascii: "$") {
+                _ = try read(build: false, depth: depth + 1)
+                _ = try read(build: false, depth: depth + 1)
+            }
+            c.at += 1
+            _ = try (c.varint(), c.varint())
+            objects[id] = items
+            return items
+        case UInt8(ascii: ";"):                               // a Map, as a dictionary
+            return try properties(until: UInt8(ascii: ":"), counts: 1, build: build, depth: depth)
+        case UInt8(ascii: "'"):                               // a Set
+            let id = objects.count
+            objects.append(NSNull())
+            while try peekTag() != UInt8(ascii: ",") { _ = try read(build: false, depth: depth + 1) }
+            c.at += 1
+            _ = try c.varint()
+            return objects[id]
+        default: throw BadBytes()
+        }
+    }
+
+    private mutating func properties(until end: UInt8, counts: Int, build: Bool, depth: Int) throws -> Any {
+        let id = objects.count
+        objects.append(NSNull())
+        var result: [String: Any] = [:]
+        while try peekTag() != end {
+            let key = try read(build: true, depth: depth + 1)
+            let name = key as? String ?? (key as? Double).map { String(Int($0)) } ?? ""
+            let wanted = build && !skip.contains(name)
+            let value = try read(build: wanted, depth: depth + 1)
+            if wanted { result[name] = value }
+        }
+        c.at += 1
+        for _ in 0..<counts { _ = try c.varint() }
+        objects[id] = result
+        return result
+    }
+}
+
+/// An IndexedDB record's key, when it's a string: where the byte that says
+/// which part of the store it's in sits, and the string.
+func indexedDBKey(_ key: ArraySlice<UInt8>) -> (part: Int, name: String)? {
+    guard let first = key.first else { return nil }
+    let part = 1 + Int(first >> 5 & 7) + 1 + Int(first >> 2 & 7) + 1
+    guard first & 3 == 0, key.count > part + 2, key[key.startIndex + part + 1] == 1 else { return nil }
+    var c = ByteCursor(Array(key), from: part + 2)
+    guard let count = try? c.varint(), count <= 256, let text = try? c.take(count * 2), c.atEnd else { return nil }
+    let units = stride(from: text.lowerBound, to: text.upperBound, by: 2).map { UInt16(c.bytes[$0]) << 8 | UInt16(c.bytes[$0 + 1]) }
+    return (part, String(decoding: units, as: UTF16.self))
+}
+
+// MARK: - Claude project threads
+
+/// One thread of a Claude project. Threads run on claude.ai, not on this Mac:
+/// what's known here is what the Claude app last read, kept in its web cache.
+struct ProjectThread: Equatable {
+    let id: String             // cmsg_…: the message it started from
+    let project: String        // chan_…
+    var name: String?          // the name you or Claude gave it
+    var text: String           // the message it started from
+    var status: String         // working, needs_input, idle or resolved
+    var unread = false
+    var lastReply: Date
+    var readAt: Date           // when the Claude app fetched this
+    var sessions: [String] = [] // the sessions working on it, less their prefix
+}
+
+/// A project's threads, and its name as its coordinator has it.
+struct ProjectThreads: Equatable {
+    let id: String
+    var name: String?
+    var threads: [ProjectThread]
+}
+
+/// `chan_…`, `cmsg_…`: ASCII letters and digits after the prefix.
+func isProjectId(_ s: String, _ prefix: String) -> Bool {
+    s.hasPrefix(prefix) && s.count > prefix.count && s.count <= 96 && s.dropFirst(prefix.count).allSatisfy(isASCIIAlnum)
+}
+
+/// "cse_A1" and "session_A1" name the same session: "A1".
+func sessionSuffix(_ id: String) -> String { id.split(separator: "_").last.map(String.init) ?? id }
+
+private let isoTime: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+}()
+
+/// "2026-11-24T03:50:20.909575Z", to the second.
+func projectTime(_ text: String?) -> Date? {
+    guard let text, text.count >= 19 else { return nil }
+    return isoTime.date(from: text.prefix(19) + ".000Z")
+}
+
+/// A project as the Claude app's cache keeps it. Threads you resolved are left
+/// out, and so are the cards a project posts about a decision (no thread of theirs).
+func projectThreads(_ stored: Any) -> ProjectThreads? {
+    guard let stored = stored as? [String: Any], let tree = stored["tree"] as? [String: Any],
+          let key = stored["conversationUuid"] as? String, key.hasPrefix("project:"),
+          let threadList = tree["threadList"] as? [String: Any], let list = threadList["rows"] as? [[String: Any]] else { return nil }
+    let project = String(key.dropFirst("project:".count))
+    guard isProjectId(project, "chan_") else { return nil }
+    // When the app fetched the threads, not when it saved its copy of them.
+    let readAt = dateFromMillis(threadList["readAt"] as? Double ?? stored["fetchedAt"] as? Double
+                                    ?? stored["writtenAt"] as? Double) ?? .distantPast
+    let known = tree["sessions"] as? [String: Any] ?? [:]
+    var titles: [String: String] = [:], bound: [String: [String]] = [:]
+    for session in known["sessions"] as? [[String: Any]] ?? [] {
+        if let id = session["id"] as? String { titles[sessionSuffix(id)] = session["title"] as? String }
+    }
+    for pair in known["bindings"] as? [[Any]] ?? [] where pair.count == 2 {
+        if let thread = pair[0] as? String, let session = pair[1] as? String {
+            bound[thread, default: []].append(sessionSuffix(session))
+        }
+    }
+    let threads = list.compactMap { row -> ProjectThread? in
+        guard let id = row["id"] as? String, isProjectId(id, "cmsg_"),
+              let status = row["thread_status"] as? String, status != "resolved",
+              row["thread_holds_only_card_presses"] as? Bool != true,
+              let last = projectTime(row["last_reply_at"] as? String ?? row["created_at"] as? String) else { return nil }
+        var sessions = bound[id] ?? []
+        for session in row["bound_sessions"] as? [[String: Any]] ?? [] {
+            if let id = (session["id"] as? String).map(sessionSuffix), !sessions.contains(id) { sessions.append(id) }
+        }
+        let name = (row["display_name"] as? String) ?? sessions.lazy.compactMap { titles[$0] }.first
+        return ProjectThread(id: id, project: project, name: plainLine(name, max: 160), text: row["body"] as? String ?? "",
+                             status: row["thread_any_session_working"] as? Bool == true ? "working" : status,
+                             unread: row["has_unread"] as? Bool ?? false, lastReply: last, readAt: readAt, sessions: sessions)
+    }
+    // Its coordinator is titled: Project coordinator ("Website")
+    let name = (known["overviewSessionId"] as? String).flatMap { titles[sessionSuffix($0)] }
+        .flatMap { title -> String? in
+            guard let open = title.firstIndex(of: "\""), let close = title.lastIndex(of: "\""), open < close else { return nil }
+            return plainLine(String(title[title.index(after: open)..<close]), max: 80)
+        }
+    return ProjectThreads(id: project, name: name, threads: threads)
+}
+
+/// Your projects' names by id, less the ones archived, from the list the
+/// Claude app keeps of them. nil if the cache doesn't hold that list.
+func projectNames(_ stored: Any) -> [String: String]? {
+    guard let queries = ((stored as? [String: Any])?["clientState"] as? [String: Any])?["queries"] as? [[String: Any]]
+    else { return nil }
+    var names: [String: String]?
+    for query in queries where (query["queryKey"] as? [Any])?.first as? String == "cc-project-channels" {
+        for project in (query["state"] as? [String: Any])?["data"] as? [[String: Any]] ?? [] {
+            guard let id = project["id"] as? String, isProjectId(id, "chan_") else { continue }
+            names = names ?? [:]
+            if project["archived_at"] is String { continue }
+            names?[id] = plainLine(project["name"] as? String, max: 80)
+        }
+    }
+    return names
+}
+
+/// The titles of project threads you've been to, by thread, from the list
+/// behind the Claude app's search box.
+func visitedThreadTitles(_ json: Data) -> [String: String] {
+    var titles: [String: String] = [:]
+    for item in (try? JSONSerialization.jsonObject(with: json)) as? [[String: Any]] ?? []
+    where item["kind"] as? String == "epitaxy-thread" {
+        guard let key = item["key"] as? String, let thread = key.split(separator: "/").last.map(String.init),
+              isProjectId(thread, "cmsg_"), let title = plainLine(item["title"] as? String, max: 160) else { continue }
+        titles[thread] = titles[thread] ?? title
+    }
+    return titles
+}
+
+/// A title for a thread that has no name yet: what its first message says, less any links.
+func threadTitle(text: String) -> String? {
+    guard !text.hasPrefix("{") else { return nil }
+    let words = text.split(whereSeparator: \.isWhitespace).filter { !$0.contains("://") }
+    return plainLine(words.joined(separator: " "), max: 160)
+}
+
+/// How long a thread the Claude app saw working is taken to be still working.
+let projectFreshFor: TimeInterval = 10 * 60
+
+/// A project thread's link: "claude-project:chan_…". The Claude app has no
+/// link to one thread of a project (its claude:// links drop which thread),
+/// so a click opens the project.
+let projectLinkPrefix = "claude-project:"
+
+/// A project thread as a row. Its state is as of the last time the Claude app
+/// read the project, so one seen working longer ago than `projectFreshFor`
+/// isn't called running or done, but to check.
+func projectRow(_ thread: ProjectThread, project: String, title: String, now: Date) -> Row {
+    let id = "project:\(thread.id)", link = projectLinkPrefix + thread.project
+    func row(_ group: Group, ask: String? = nil, detail: String? = nil) -> Row {
+        Row(id: id, group: group, title: title, ask: ask, detail: detail, context: project, since: thread.lastReply, link: link)
+    }
+    let fresh = now.timeIntervalSince(thread.readAt) < projectFreshFor
+    switch thread.status {
+    case "working":
+        if fresh { return row(.running) }
+        return row(.review, detail: "Was working when Claude last read \(project)")
+    case "needs_input":
+        return row(.yourTurn, ask: fresh ? "Waiting for your answer" : "Was waiting for your answer when Claude last read \(project)")
+    default:
+        let recent = now.timeIntervalSince(thread.lastReply) <= Board.recentLimit
+        return thread.unread && recent ? row(.review, detail: "New reply in \(project)") : row(.done)
+    }
+}
+
+/// Claude's rows plus its projects' threads. A session on this Mac that works
+/// for a thread is listed as the thread, once: its own state is live, so it
+/// stays, under the project, with the thread's title when its own says nothing.
+/// `workers` are those sessions' ids on claude.ai, by session.
+func mergeProjects(claude: [Row], threads: [Row], sessions: [String: [String]], workers: [String: String]) -> [Row] {
+    guard !threads.isEmpty else { return claude }
+    var byWorker: [String: Row] = [:]
+    for row in threads {
+        for session in sessions[row.id] ?? [] { byWorker[session] = row }
+    }
+    var shown = Set<String>()
+    let rows = claude.map { row -> Row in
+        guard let worker = workers[row.id], let thread = byWorker[worker] else { return row }
+        shown.insert(thread.id)
+        var row = row
+        if row.title.hasSuffix("(from a project)") { row.title = thread.title }
+        row.context = thread.context
+        return row
+    }
+    return rowsInOrder(rows + threads.filter { !shown.contains($0.id) })
+}
+
+/// A LevelDB folder's files as stamps, to notice a change: a stat of each, the
+/// folder listed again only when a file came or went.
+struct LevelDBStamps {
+    let folder: String
+    private var listed: FileStamp?
+    private var paths: [String] = []
+
+    init(folder: String) { self.folder = folder }
+
+    mutating func current() -> [FileStamp?] {
+        let stamp = pathStamp(folder)
+        if stamp != listed || stamp == nil {
+            listed = stamp
+            paths = ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [])
+                .filter { $0.hasSuffix(".log") || $0.hasSuffix(".ldb") }.sorted().map { folder + "/" + $0 }
+        }
+        return paths.map(pathStamp)
+    }
+}
+
+/// Reads the project threads the Claude app keeps in its web cache, on the
+/// engine's queue, while a panel shows. Each tick is a stat of the cache's few
+/// files; changed ones are read at most every 10 s, and a project is decoded
+/// only when the app wrote it again. Only the projects' records, the list of
+/// projects and the list of visited threads are decoded.
+final class ClaudeProjectsWatcher {
+    static let storage = Paths.home.appendingPathComponent("Library/Application Support/Claude").path
+    private let database: String
+    private var files: LevelDBStamps
+    private var visitedFiles: LevelDBStamps
+    private var stamps: [FileStamp?] = []
+    private var lastRead = Date.distantPast
+    /// By the record's whole key: the app keeps each project's dates in a record of
+    /// their own, which holds no threads (nil here, so it's not decoded again).
+    private var decoded: [[UInt8]: (sequence: UInt64, project: ProjectThreads?)] = [:]
+    private var namesSequence: UInt64 = 0
+    private var names: [String: String]?
+    private var visitedStamps: [FileStamp?] = []
+    private var visited: [String: String] = [:]
+    private(set) var projects: [ProjectThreads] = []
+    private(set) var reads = 0
+
+    init(storage: String = ClaudeProjectsWatcher.storage) {
+        database = storage + "/IndexedDB/https_claude.ai_0.indexeddb"
+        files = LevelDBStamps(folder: database + ".leveldb")
+        visitedFiles = LevelDBStamps(folder: storage + "/Session Storage")
+    }
+
+    /// One tick; true if a thread changed.
+    @discardableResult
+    func refresh(now: Date = Date()) -> Bool {
+        guard now.timeIntervalSince(lastRead) >= 10 else { return false }
+        let current = files.current()
+        guard !current.isEmpty, current != stamps else { return false }
+        lastRead = now
+        let before = projects
+        guard autoreleasepool(invoking: read) else { return false }
+        stamps = current
+        reads += 1
+        return projects != before
+    }
+
+    /// No panel shows: drop the threads.
+    func clear() {
+        stamps = []
+        lastRead = .distantPast
+        projects = []
+    }
+
+    private func read() -> Bool {
+        guard let entries = LevelDB.entries(folder: database + ".leveldb", wanted: { key in
+            guard let key = indexedDBKey(key) else { return false }
+            return key.name == "react-query-cache" || key.name.hasPrefix("project:chan_")
+        }) else { return false }
+        for (key, entry) in entries {
+            // Part 1 of a store holds its values.
+            guard let (part, name) = indexedDBKey(key[...]), key[part] == 1 else { continue }
+            func value(skip: Set<String>) -> Any? {
+                var c = ByteCursor(entry.value)
+                guard (try? c.varint()) != nil else { return nil }
+                var bytes = Array(entry.value[c.at...])
+                if bytes.starts(with: [0xff, 0x11, 0x01]) {
+                    // Kept in a file of its own, which part 3 names by number.
+                    var sibling = key
+                    sibling[part] = 3
+                    guard let file = entries[sibling].flatMap({ blobFile(database: key[1], $0.value) }),
+                          let data = readFile(file, limit: webCacheLimit) else { return nil }
+                    bytes = [UInt8](data)
+                }
+                return try? V8Reader.value(bytes, skip: skip)
+            }
+            if name == "react-query-cache" {
+                guard entry.sequence != namesSequence, let stored = value(skip: ["mutations"]) else { continue }
+                namesSequence = entry.sequence
+                names = projectNames(stored) ?? names
+            } else {
+                if decoded[key]?.sequence == entry.sequence { continue }
+                // Not the messages themselves, only the list of threads. One that
+                // can't be read now stays as it was, and is tried again.
+                guard let stored = value(skip: ["chat", "threads", "pullRequests"]) else { continue }
+                decoded[key] = (entry.sequence, projectThreads(stored))
+            }
+        }
+        for key in Array(decoded.keys) where entries[key] == nil { decoded[key] = nil }
+        projects = decoded.values.compactMap(\.project).sorted { $0.id < $1.id }
+        return true
+    }
+
+    private func blobFile(database id: UInt8, _ value: [UInt8]) -> String? {
+        var c = ByteCursor(value)
+        guard (try? c.byte()) == 0, let number = try? c.varint() else { return nil }
+        return database + ".blob/" + String(id, radix: 16) + "/" + String(format: "%02x", number >> 8 & 0xff) + "/"
+            + String(number, radix: 16)
+    }
+
+    /// The threads as rows, and each row's sessions on claude.ai.
+    func rows(now: Date) -> (rows: [Row], sessions: [String: [String]]) {
+        var rows: [Row] = [], sessions: [String: [String]] = [:]
+        for project in projects {
+            // Not on your list: archived, or another account's.
+            if let names, names[project.id] == nil { continue }
+            let name = names?[project.id] ?? project.name ?? "Claude project"
+            for thread in project.threads where now.timeIntervalSince(thread.lastReply) <= Board.window {
+                let title = thread.name ?? visitedTitle(thread.id) ?? threadTitle(text: thread.text) ?? "Thread in \(name)"
+                let row = projectRow(thread, project: name, title: title, now: now)
+                rows.append(row)
+                sessions[row.id] = thread.sessions
+            }
+        }
+        return (rows, sessions)
+    }
+
+    /// The title of a thread you've been to; the list is read again only when it changed.
+    private func visitedTitle(_ thread: String) -> String? {
+        if let title = visited[thread] { return title }
+        let current = visitedFiles.current()
+        guard current != visitedStamps else { return nil }
+        visitedStamps = current
+        let name = Array("-cmdk-navigation-history:".utf8)
+        let lists = LevelDB.entries(folder: visitedFiles.folder) { key in
+            key.starts(with: Array("map-".utf8)) && key.count < 200 && String(decoding: key, as: UTF8.self)
+                .contains(String(decoding: name, as: UTF8.self))
+        } ?? [:]
+        for list in lists.values.sorted(by: { $0.sequence < $1.sequence }) {
+            let units = stride(from: 0, to: list.value.count - 1, by: 2).map { UInt16(list.value[$0]) | UInt16(list.value[$0 + 1]) << 8 }
+            visited.merge(visitedThreadTitles(Data(String(decoding: units, as: UTF16.self).utf8))) { $1 }
+        }
+        return visited[thread]
+    }
+}
+
 // MARK: - Engine
 
 /// Owns all file access, on one low-priority serial queue.
@@ -2223,6 +3382,9 @@ final class SessionEngine {
     /// Each recent finished session's turn card, by transcript path: read only
     /// while the window or panel shows, and again only when the transcript changes.
     private var cardCache: [String: (stamp: FileStamp, card: TurnCard?)] = [:]
+    private var titleCache: [String: (size: Int64, title: String?, read: Date)] = [:]
+    /// Whether Herdr runs each terminal session, by live record key: a process's ancestors don't change.
+    private var herdrHosted: [String: Bool] = [:]
     private var cardReads = 0
     /// A record is written about 2 s after its transcript ends, which triggers a
     /// look; this also looks every 30 s in case a transcript ends later.
@@ -2233,6 +3395,7 @@ final class SessionEngine {
     private let antigravity = AppThreadsWatcher.antigravity()
     private let orcaAdopted = AdoptedIds()
     private lazy var orca = AppThreadsWatcher.orca(adopted: orcaAdopted)
+    private let projects = ClaudeProjectsWatcher()
     private var otherApps: DispatchSourceTimer?
 
     func start() {
@@ -2269,8 +3432,10 @@ final class SessionEngine {
             engine.cursor.refresh()
             engine.antigravity.refresh()
             engine.orca.refresh()
+            engine.projects.refresh()
             let claude = classify(desk: engine.desk.values.compactMap(\.record), live: engine.live, now: Date(),
-                                  activities: activities, cards: engine.currentCards(), background: engine.backgroundWork())
+                                  activities: activities, cards: engine.currentCards(), background: engine.backgroundWork(),
+                                  titles: engine.terminalTitles())
             return engine.withOtherApps(claude)
         }
     }
@@ -2279,6 +3444,13 @@ final class SessionEngine {
         let result = readLiveRecords(exited: exited)
         live = result.records
         exited.formIntersection(result.present)
+        for (pid, record) in live where record.hostId == nil {
+            let hosted = herdrHosted[record.key] ?? (herdrCore(running: pid) != nil)
+            herdrHosted[record.key] = hosted
+            live[pid]?.inHerdr = hosted
+        }
+        let keys = Set(live.values.map(\.key))
+        herdrHosted = herdrHosted.filter { keys.contains($0.key) }
         for (pid, source) in exitSources where live[pid] == nil {
             source.cancel()
             exitSources[pid] = nil
@@ -2316,7 +3488,8 @@ final class SessionEngine {
                 apps.schedule(deadline: .now(), repeating: 2, leeway: .milliseconds(500))
                 apps.setEventHandler { [weak self] in
                     guard let self else { return }
-                    let changed = [self.codex.refresh(), self.cursor.refresh(), self.antigravity.refresh(), self.orca.refresh()]
+                    let changed = [self.codex.refresh(), self.cursor.refresh(), self.antigravity.refresh(), self.orca.refresh(),
+                                   self.projects.refresh()]
                     if changed.contains(true) { self.publishIfChanged() }
                 }
                 apps.resume()
@@ -2328,6 +3501,7 @@ final class SessionEngine {
                 self.cursor.clear()
                 self.antigravity.clear()
                 self.orca.clear()
+                self.projects.clear()
             }
             self.syncActivityWatchers()
             self.publishIfChanged()
@@ -2367,6 +3541,32 @@ final class SessionEngine {
             if tasks > 0 { work[pid] = tasks }
         }
         return work
+    }
+
+    /// Titles of terminal sessions whose name Claude Code made up from the folder,
+    /// by process id. A stat per session; a transcript that grew is read again
+    /// at most every 10 s until it has a title, then every minute.
+    private func terminalTitles() -> [Int32: String] {
+        guard activityWanted else { return [:] }
+        let now = Date()
+        var titles: [Int32: String] = [:]
+        var kept = Set<String>()
+        for (pid, record) in live where record.hostId == nil && record.nameIsDerived {
+            guard let id = record.cliSessionId else { continue }
+            let path = transcriptPath(cwd: record.cwd, cliSessionId: id)
+            kept.insert(path)
+            guard let size = fileStamp(path)?.size else { continue }
+            var entry = titleCache[path]
+            if entry == nil || entry!.size != size
+                && now.timeIntervalSince(entry!.read) >= (entry!.title == nil ? 10 : 60) {
+                let found = autoreleasepool { transcriptTitle(path: path) }
+                entry = (size, found ?? entry?.title, now)
+                titleCache[path] = entry
+            }
+            if let title = entry?.title { titles[pid] = title }
+        }
+        for path in Array(titleCache.keys) where !kept.contains(path) { titleCache[path] = nil }
+        return titles
     }
 
     /// The turn cards of recent sessions that are not running, by session id.
@@ -2464,8 +3664,13 @@ final class SessionEngine {
         }
     }
 
-    /// Claude's rows plus the other apps', each Claude session Orca runs listed once.
-    private func withOtherApps(_ claude: [Row]) -> [Row] {
+    /// Claude's rows plus its projects' threads and the other apps', each Claude session
+    /// Orca runs, or a project's thread runs on this Mac, listed once.
+    private func withOtherApps(_ rows: [Row]) -> [Row] {
+        let threads = projects.rows(now: Date())
+        let workers = Dictionary(desk.values.compactMap { e in e.record.flatMap { r in r.threadWorker.map { (r.sessionId, $0) } } },
+                                 uniquingKeysWith: { a, _ in a })
+        let claude = mergeProjects(claude: rows, threads: threads.rows, sessions: threads.sessions, workers: workers)
         let others = codex.rows + cursor.rows + antigravity.rows
         guard !orca.rows.isEmpty else { return others.isEmpty ? claude : rowsInOrder(claude + others) }
         let sessions = Dictionary(live.values.compactMap { r in r.cliSessionId.map { (r.pid, $0) } },
@@ -2476,7 +3681,7 @@ final class SessionEngine {
 
     private func publishIfChanged() {
         let claude = classify(desk: desk.values.compactMap(\.record), live: live, now: Date(), activities: activities,
-                              cards: currentCards(), background: backgroundWork())
+                              cards: currentCards(), background: backgroundWork(), titles: terminalTitles())
         let rows = withOtherApps(claude)
         guard rows != lastRows else { return }
         lastRows = rows
@@ -2548,6 +3753,7 @@ final class SessionModel: ObservableObject {
     private var sourceRows: [Row] = []
     private(set) var tags = SessionTags.load()
     private(set) var snoozes: SessionSnoozes
+    private(set) var hides: SessionHides
     /// When each snooze ran out on its own: the session glows amber again
     /// for a while, as if it had just asked.
     private(set) var wokeAt: [String: Date] = [:]
@@ -2561,6 +3767,7 @@ final class SessionModel: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         snoozes = SessionSnoozes.load(defaults)
+        hides = SessionHides.load(defaults)
     }
 
     /// Sets the rows, with your tags and snoozes on them.
@@ -2569,11 +3776,32 @@ final class SessionModel: ObservableObject {
         let ended = snoozes.expire(now: Date())
         wokeAt.merge(ended) { $1 }
         if snoozes.prune(rows) || !ended.isEmpty { snoozes.save(defaults) }
+        if hides.prune(rows, now: Date()) { hides.save(defaults) }
         self.rows = decorated()
         scheduleWake()
     }
 
-    private func decorated() -> [Row] { snoozes.apply(to: tags.apply(to: sourceRows), now: Date()) }
+    private func decorated() -> [Row] {
+        hides.apply(to: snoozes.apply(to: tags.apply(to: sourceRows), now: Date()))
+    }
+
+    /// Out of the window and the counts until the session next changes.
+    func hide(_ row: Row) {
+        hides.hide(row.id, at: Date())
+        hidesChanged()
+    }
+
+    /// Back where it was, without waiting for it to change.
+    func unhide(_ row: Row) {
+        hides.show(row.id)
+        hidesChanged()
+    }
+
+    private func hidesChanged() {
+        hides.save(defaults)
+        rows = decorated()
+        onTagsChanged?()
+    }
 
     /// Holds the session until then, or until it moves on.
     func snooze(_ row: Row, until: Date) {
@@ -2641,9 +3869,11 @@ final class SessionModel: ObservableObject {
     func forgetArchived(_ ids: Set<String>) {
         let snoozeGone = snoozes.forget(ids)
         if snoozeGone { snoozes.save(defaults) }
+        let hideGone = hides.forget(ids)
+        if hideGone { hides.save(defaults) }
         if tags.forget(ids) {
             tagsChanged()
-        } else if snoozeGone {
+        } else if snoozeGone || hideGone {
             rows = decorated()
             onTagsChanged?()
         }
@@ -2662,7 +3892,9 @@ final class SessionModel: ObservableObject {
                    newTag: { [weak self] row in self?.onNewTag?(row) },
                    clear: { [weak self] row in self?.clearTags(on: row) },
                    snooze: { [weak self] row, until in self?.snooze(row, until: until) },
-                   wake: { [weak self] row in self?.wake(row) })
+                   wake: { [weak self] row in self?.wake(row) },
+                   hide: { [weak self] row in self?.hide(row) },
+                   unhide: { [weak self] row in self?.unhide(row) })
     }
     /// Drives the "3 min ago" labels. Ticks only while a panel is showing.
     @Published var now = Date()
@@ -3187,6 +4419,8 @@ struct TagActions {
     var clear: (Row) -> Void = { _ in }
     var snooze: (Row, Date) -> Void = { _, _ in }
     var wake: (Row) -> Void = { _ in }
+    var hide: (Row) -> Void = { _ in }
+    var unhide: (Row) -> Void = { _ in }
 }
 
 private struct TagActionsKey: EnvironmentKey { static let defaultValue = TagActions() }
@@ -3198,7 +4432,8 @@ extension EnvironmentValues {
 }
 
 extension View {
-    /// Right-click to tag the session (Claude app sessions only).
+    /// Right-click to snooze, hide or tag the session (tags and snoozes
+    /// are for Claude app sessions only; any app's can be hidden).
     func tagMenu(_ row: Row) -> some View { modifier(TagMenu(row: row)) }
 }
 
@@ -3207,7 +4442,9 @@ struct TagMenu: ViewModifier {
     @Environment(\.tagActions) private var actions
 
     func body(content: Content) -> some View {
-        if actions.enabled && SessionTags.taggable(row) {
+        let taggable = SessionTags.taggable(row)
+        let hideable = SessionHides.hideable(row)
+        if actions.enabled && (taggable || hideable || row.hidden) {
             content.contextMenu {
                 if let until = row.snoozedUntil, row.snoozed {
                     Section("Snoozed " + snoozeWhen(until, now: Date())) {
@@ -3221,17 +4458,24 @@ struct TagMenu: ViewModifier {
                     } label: {
                         Label("Snooze", systemImage: "moon.zzz")
                     }
+                }
+                if row.hidden {
+                    Button("Show Again") { actions.unhide(row) }
+                } else if hideable {
+                    Button("Hide Until Next Update") { actions.hide(row) }
+                }
+                if taggable {
                     Divider()
-                }
-                Section("Tags") {
-                    ForEach(actions.known, id: \.self) { tag in
-                        Toggle(tag, isOn: Binding(get: { row.tags.contains(tag) },
-                                                  set: { _ in actions.toggle(row, tag) }))
+                    Section("Tags") {
+                        ForEach(actions.known, id: \.self) { tag in
+                            Toggle(tag, isOn: Binding(get: { row.tags.contains(tag) },
+                                                      set: { _ in actions.toggle(row, tag) }))
+                        }
                     }
+                    Divider()
+                    Button("New Tag…") { actions.newTag(row) }
+                    if !row.tags.isEmpty { Button("Remove Tags") { actions.clear(row) } }
                 }
-                Divider()
-                Button("New Tag…") { actions.newTag(row) }
-                if !row.tags.isEmpty { Button("Remove Tags") { actions.clear(row) } }
             }
         } else {
             content
@@ -3631,7 +4875,7 @@ struct SessionRow: View {
                     .fill(Color.primary.opacity(hovering && canOpen ? 0.07 : 0)))
         }
         .buttonStyle(.plain)
-        .pointerStyle(canOpen ? .link : nil)
+        .linkPointer(canOpen)
         .onHover { hovering = $0 }
         .opacity(dimmed || row.held ? 0.72 : 1)
         .help(tooltip)
@@ -3707,7 +4951,7 @@ struct DisclosureTitle: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .pointerStyle(.link)
+        .linkPointer()
         .accessibilityLabel("\(title), \(count)")
         .accessibilityValue(expanded ? "expanded" : "collapsed")
         .accessibilityAddTraits(.isHeader)
@@ -3735,7 +4979,7 @@ struct OlderToggle: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .pointerStyle(.link)
+        .linkPointer()
     }
 }
 
@@ -3777,6 +5021,7 @@ struct PanelView: View {
     @AppStorage("showTerminal") private var showTerminal = false
     @AppStorage("showOlder") private var showOlder = false
     @AppStorage("showHeld") private var showHeld = false
+    @AppStorage("showHidden") private var showHidden = false
     @AppStorage("showSnoozed") private var showSnoozed = false
     @State private var loginOn = LoginItem.isEnabled
 
@@ -3864,6 +5109,12 @@ struct PanelView: View {
                     DisclosureTitle(title: "On hold", count: b.onHold.count, expanded: $showHeld)
                     if showHeld || expandAll {
                         ForEach(b.onHold) { SessionRow(row: $0, now: now, open: open) }
+                    }
+                }
+                if !b.hidden.isEmpty {
+                    DisclosureTitle(title: "Hidden", count: b.hidden.count, expanded: $showHidden)
+                    if showHidden || expandAll {
+                        ForEach(b.hidden) { SessionRow(row: $0, now: now, open: open) }
                     }
                 }
                 if !b.done.isEmpty {
@@ -3979,10 +5230,10 @@ final class PanelController: NSObject, NSPopoverDelegate {
     }
 
     private func open(_ row: Row) {
-        guard let url = row.openURL else { return }
+        guard row.openURL != nil else { return }
         popover?.performClose(nil)
         model.markOpened(row)
-        NSWorkspace.shared.open(url)
+        openRow(row)
     }
 }
 
@@ -3995,23 +5246,38 @@ struct CompactRow: View {
     /// The response button, on rows that have a reply to show; the reply opens under the row.
     var responseShown = false
     var toggleResponse: (() -> Void)? = nil
+    /// The eye under the pointer; off where Hide is a button of its own (a chip's card).
+    var hideButton = true
     @State private var hovering = false
+    /// The pointer anywhere on the row, its buttons included.
+    @State private var rowHover = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.highContrast) private var contrast
+    @Environment(\.tagActions) private var actions
 
     private var response: String? { toggleResponse == nil ? nil : row.card?.response }
+
+    /// Hide, in the time's place, while the pointer is on a row that can be hidden.
+    private var showHide: Bool {
+        hideButton && (rowHover || forcedHover == row.id) && actions.enabled && SessionHides.hideable(row)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             line
                 // Beside the row's own button, not inside it, so a click here never opens the session.
                 .overlay(alignment: .topTrailing) {
-                    if let toggleResponse, response != nil {
-                        ResponseToggle(shown: responseShown, action: toggleResponse)
-                            .testFrame("response:\(row.id)")
-                            .padding(.top, 2)
-                            .padding(.trailing, 4)
+                    HStack(spacing: 0) {
+                        if showHide {
+                            HideToggle { actions.hide(row) }.testFrame("row-hide:\(row.id)")
+                        }
+                        if let toggleResponse, response != nil {
+                            ResponseToggle(shown: responseShown, action: toggleResponse)
+                                .testFrame("response:\(row.id)")
+                        }
                     }
+                    .padding(.top, 2)
+                    .padding(.trailing, 4)
                 }
             if responseShown, let response {
                 ResponseDrawer(text: response, open: { open(row) })
@@ -4020,7 +5286,11 @@ struct CompactRow: View {
                     .padding(.bottom, 6)
             }
         }
+        .onHover { rowHover = $0 }
         .tagMenu(row)
+        .accessibilityAction(named: "Hide Until Next Update") {
+            if actions.enabled && SessionHides.hideable(row) { actions.hide(row) }
+        }
     }
 
     private var line: some View {
@@ -4073,6 +5343,7 @@ struct CompactRow: View {
                             Text(compactAge(since: row.since, now: now))
                                 .font(.system(size: 10).monospacedDigit())
                                 .foregroundStyle(p.time)
+                                .opacity(showHide ? 0 : 1)   // Hide sits here under the pointer
                         }
                         if response != nil { Color.clear.frame(width: 18, height: 1) }   // room for the response button
                     }
@@ -4108,7 +5379,7 @@ struct CompactRow: View {
                           : Color.primary.opacity(hovering && row.link != nil ? 0.08 : 0)))
         }
         .buttonStyle(.plain)
-        .pointerStyle(row.link != nil ? .link : nil)
+        .linkPointer(row.link != nil)
         .onHover { hovering = $0 }
         .help([row.title, question ?? row.ask ?? row.detail,
                quiet.map { quietPhrase($0) + ": it may be stuck, or in one long command" }]
@@ -4135,6 +5406,159 @@ extension View {
 }
 
 /// The response button on a row or card: shows the session's latest reply in place.
+/// Hide Until Next Update in one click, on a row or card under the pointer.
+struct HideToggle: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "eye.slash")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Color.secondary)
+                .frame(width: 20, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .linkPointer()
+        .help("Hide until it next updates")
+        .backgroundHint("Hide until it next updates")
+        .accessibilityLabel("Hide until it next updates")
+    }
+}
+
+/// --snapshot … --hover-row <id>: draws that row or card as if the pointer were on it.
+var forcedHover: String? = nil
+/// --snapshot … --hint: draws the tooltips of the controls under that pointer.
+var forcedHints = false
+
+extension View {
+    /// A tooltip for a control in the keep-on-top window, drawn here, to its
+    /// left: macOS shows no tooltips for an app that isn't in front, which
+    /// Limbo never is.
+    func backgroundHint(_ text: String) -> some View { modifier(BackgroundHint(text: text)) }
+
+    /// The pointing hand over a link or button, even while another app is
+    /// in front (see HandCursor). Off when `on` is false.
+    func linkPointer(_ on: Bool = true) -> some View { modifier(LinkPointer(on: on)) }
+}
+
+/// The pointing hand over the window's links and buttons. macOS changes the
+/// cursor only for the app in front, which Limbo never is, so while the
+/// pointer is on one of them the window server's background-cursor setting
+/// is on, as on the resize edges. Nested ones (Hide inside a row) are
+/// counted, so moving from one to the other never drops the hand.
+enum HandCursor {
+    private(set) static var regions = 0
+
+    static func enter() {
+        regions += 1
+        show()
+    }
+
+    /// The pointer moved inside: the hand again (a resize edge or SwiftUI may have set another).
+    static func moved() { if regions > 0 { show() } }
+
+    static func leave() {
+        regions = max(0, regions - 1)
+        if regions > 0 {
+            show()
+        } else {
+            NSCursor.arrow.set()
+            BackgroundCursor.allow(false)
+        }
+    }
+
+    private static func show() {
+        BackgroundCursor.allow(true)
+        NSCursor.pointingHand.set()
+    }
+}
+
+struct LinkPointer: ViewModifier {
+    let on: Bool
+    @State private var inside = false
+
+    func body(content: Content) -> some View {
+        content
+            .pointerStyle(on ? .link : nil)
+            .onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    guard on else { leave(); return }
+                    if inside {
+                        HandCursor.moved()
+                    } else {
+                        inside = true
+                        HandCursor.enter()
+                    }
+                case .ended:
+                    leave()
+                }
+            }
+            .onChange(of: on) { _, now in if !now { leave() } }
+            .onDisappear { leave() }   // a click that hides or opens it can take it away under the pointer
+    }
+
+    private func leave() {
+        guard inside else { return }
+        inside = false
+        HandCursor.leave()
+    }
+}
+
+struct BackgroundHint: ViewModifier {
+    let text: String
+    @State private var inside = false
+    @State private var tipShown = false
+    @State private var tipDelay: Task<Void, Never>?
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .leading) {
+                if tipShown || forcedHints {
+                    Text(text)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.primary)
+                        .fixedSize()
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(scheme == .dark ? Color(white: 0.2) : Color(white: 0.97)))
+                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.15)))
+                        .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+                        .fixedSize()
+                        // Hung from a zero-width box at the control's left edge, so it reaches left, into the window.
+                        .frame(width: 0, alignment: .trailing)
+                        .offset(x: -4)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    guard !inside else { return }
+                    inside = true
+                    tipDelay = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(600))
+                        if !Task.isCancelled && inside { tipShown = true }
+                    }
+                case .ended:
+                    leave()
+                }
+            }
+            .onDisappear { leave() }
+    }
+
+    private func leave() {
+        tipDelay?.cancel()
+        tipShown = false
+        inside = false
+    }
+}
+
 struct ResponseToggle: View {
     let shown: Bool
     let action: () -> Void
@@ -4150,7 +5574,7 @@ struct ResponseToggle: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .pointerStyle(.link)
+        .linkPointer()
         .help(shown ? "Hide the latest response" : "Show the latest response")
         .accessibilityLabel(shown ? "Hide the latest response" : "Show the latest response")
     }
@@ -4186,7 +5610,7 @@ struct ResponseDrawer: View {
                 .foregroundStyle(p.review)
             }
             .buttonStyle(.plain)
-            .pointerStyle(.link)
+            .linkPointer()
             .accessibilityLabel("Open the session in Claude")
         }
         .padding(.horizontal, 9)
@@ -4230,11 +5654,16 @@ struct AnswerCard: View {
     /// The button being pressed right now, and why the last click only opened the session.
     var answering: String? = nil
     var note: String? = nil
+    /// The eye under the pointer; off where Hide is a button of its own (a chip's card).
+    var hideButton = true
+    @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.highContrast) private var contrast
+    @Environment(\.tagActions) private var actions
 
     var body: some View {
         let p = Palette(scheme, contrast: contrast)
+        let showHide = hovering || forcedHover == row.id
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
                 Button { open(row) } label: {
@@ -4253,8 +5682,16 @@ struct AnswerCard: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .pointerStyle(.link)
+                .linkPointer()
                 .help("Open in Claude")
+                if hideButton && actions.enabled && SessionHides.hideable(row) {
+                    // Its place is kept, so the time doesn't move as the pointer comes and goes.
+                    HideToggle { actions.hide(row) }
+                        .opacity(showHide ? 1 : 0)
+                        .allowsHitTesting(showHide)
+                        .accessibilityHidden(!showHide)
+                        .testFrame("card-hide:\(row.id)")
+                }
                 if card.response != nil {
                     ResponseToggle(shown: responseShown, action: toggleResponse).testFrame("response:\(row.id)")
                 }
@@ -4287,8 +5724,14 @@ struct AnswerCard: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.5))
             }
         }
-        .onHover { if $0 { warm?() } }
+        .onHover { inside in
+            hovering = inside
+            if inside { warm?() }
+        }
         .tagMenu(row)
+        .accessibilityAction(named: "Hide Until Next Update") {
+            if actions.enabled && SessionHides.hideable(row) { actions.hide(row) }
+        }
         .padding(.horizontal, 6)
         .padding(.bottom, 6)
     }
@@ -4375,7 +5818,7 @@ struct AnswerButton: View {
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
-        .pointerStyle(.link)
+        .linkPointer()
         .fixedSize()
         .help(answersHere ? "Answers “\(label)” in Claude" : "Opens the session in Claude, where you answer")
         .accessibilityLabel(answersHere ? "\(label). Answers in Claude" : "\(label). Opens the session in Claude")
@@ -4420,23 +5863,27 @@ struct FloatingRows {
     let finished: [Row]
     /// Sessions you put on hold, within the header's time choice; listed last.
     let onHold: [Row]
-    /// Sessions you snoozed, until they wake; listed after the finished ones.
+    /// Sessions you snoozed, until they wake: never listed, only a moon and
+    /// a count in the header (and the strip, bar and dots), whose menu wakes them.
     let snoozed: [Row]
     /// Waiting or review sessions older than the header's time choice.
     let hidden: Int
 
-    init(board: Board, now: Date, within limit: TimeInterval, finishedWithin: TimeInterval) {
+    /// `woke`: when snoozes ran out; a finished session counts from then.
+    init(board: Board, now: Date, within limit: TimeInterval, finishedWithin: TimeInterval, woke: [String: Date] = [:]) {
         let allWaiting = board.yourTurn + board.older
         running = board.running
         waiting = allWaiting.filter { now.timeIntervalSince($0.since) <= limit }
         review = board.review.filter { now.timeIntervalSince($0.since) <= limit }
-        finished = board.justFinished + board.done.filter { now.timeIntervalSince($0.since) <= finishedWithin }
+        finished = board.justFinished + board.done.filter {
+            now.timeIntervalSince(max($0.since, woke[$0.id] ?? .distantPast)) <= finishedWithin
+        }
         onHold = board.onHold.filter { now.timeIntervalSince($0.since) <= limit }
         snoozed = board.snoozed.sorted { ($0.snoozedUntil ?? .distantFuture) < ($1.snoozedUntil ?? .distantFuture) }
         hidden = (allWaiting + board.review).filter { now.timeIntervalSince($0.since) > limit }.count
     }
 
-    var all: [Row] { running + waiting + review + finished + snoozed + onHold }
+    var all: [Row] { running + waiting + review + finished + onHold }
 
     func rows(_ filter: RowFilter?) -> [Row] {
         switch filter {
@@ -4535,7 +5982,7 @@ struct FloatingView: View {
 
     var body: some View {
         let list = FloatingRows(board: Board(rows: model.rows, now: model.now), now: model.now,
-                                within: window.hours * 3600, finishedWithin: Self.doneShownFor)
+                                within: window.hours * 3600, finishedWithin: Self.doneShownFor, woke: model.wokeAt)
         SwiftUI.Group {
             switch layout.current {
             case .list: full(list)
@@ -4611,7 +6058,7 @@ struct FloatingView: View {
                         .buttonStyle(.plain)
                         .fontWeight(.semibold)
                         .foregroundStyle(palette.review)
-                        .pointerStyle(.link)
+                        .linkPointer()
                 }
                 .font(.system(size: 11))
                 .padding(.leading, 36)
@@ -4635,14 +6082,14 @@ struct FloatingView: View {
     static let corner: CGFloat = 16
 
     /// The cards ("Waiting on you"), then the other sessions under small
-    /// headings: Running, Needs you, Ready for review, Finished, Snoozed, On hold.
+    /// headings: Running, Needs you, Ready for review, Finished, On hold.
+    /// Snoozed sessions aren't listed: the header's moon counts them.
     private func content(_ carded: [Row], _ rows: [Row]) -> some View {
         let sections: [(title: String, rows: [Row])] = [
             ("Running", rows.filter { $0.group == .running && !$0.held }),
             ("Needs you", rows.filter { $0.group == .yourTurn && !$0.held }),
             ("Ready for review", rows.filter { $0.group == .review && !$0.held }),
             ("Finished", rows.filter { ($0.group == .justFinished || $0.group == .done) && !$0.held }),
-            ("Snoozed", rows.filter(\.snoozed)),
             ("On hold", rows.filter { $0.held && !$0.snoozed }),
         ].filter { !$0.rows.isEmpty }
         return VStack(alignment: .leading, spacing: 0) {
@@ -4746,16 +6193,22 @@ struct FloatingView: View {
             LimboMark(size: 16)
             // Full chips when they fit, then compact ones (mark and number),
             // then a check for Got it, then only the chosen filter's chip: the
-            // header never grows past the window.
+            // header never grows past the window. Snoozed sessions aren't
+            // listed: a moon counts them (its menu wakes them), and gives way
+            // to the counts when there isn't room for both.
             // (In a stack of its own: a priority set inside an `if` is lost.)
             HStack(spacing: 0) {
                 if counts {
                     ViewThatFits(in: .horizontal) {
-                        headerCounts(list, filter: active, fit: .full)
-                        headerCounts(list, filter: active, fit: .compact)
-                        headerCounts(list, filter: active, fit: .compactIcon)
-                        headerCounts(list, filter: active, fit: .minimal)
+                        headerCounts(list, filter: active, fit: .full, moon: true)
+                        headerCounts(list, filter: active, fit: .compact, moon: true)
+                        headerCounts(list, filter: active, fit: .compactIcon, moon: true)
+                        headerCounts(list, filter: active, fit: .compact, moon: false)
+                        headerCounts(list, filter: active, fit: .compactIcon, moon: false)
+                        headerCounts(list, filter: active, fit: .minimal, moon: false)
                     }
+                } else {
+                    headerMoon(list)
                 }
             }
             .layoutPriority(1)
@@ -4789,6 +6242,7 @@ struct FloatingView: View {
                 .overlay(Capsule().strokeBorder(Color.primary.opacity(contrast ? 0.6 : 0)))
             }
             .menuStyle(.button)
+            .linkPointer()
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
@@ -4803,6 +6257,7 @@ struct FloatingView: View {
             }
             .buttonStyle(.plain)
             .help("Stop keeping on top")
+            .linkPointer()
             .accessibilityLabel("Stop keeping on top")
         }
         .padding(.horizontal, 12)
@@ -4830,7 +6285,7 @@ struct FloatingView: View {
 
     /// The counts as chips that filter the list, "All finished" or "All
     /// caught up" when there are none, and Got it while it glows amber or green.
-    private func headerCounts(_ list: FloatingRows, filter active: RowFilter?, fit: HeaderFit) -> some View {
+    private func headerCounts(_ list: FloatingRows, filter active: RowFilter?, fit: HeaderFit, moon: Bool) -> some View {
         let all = RowFilter.allCases.filter { list.count($0) > 0 }
         let kinds = fit == .minimal ? all.filter { $0 == active } : all
         let compact = fit != .full
@@ -4853,7 +6308,7 @@ struct FloatingView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .pointerStyle(.link)
+                .linkPointer()
                 .help("Got it: stop the green, you've seen that everything finished")
                 .accessibilityLabel("All finished. Got it")
             } else if title {
@@ -4885,13 +6340,20 @@ struct FloatingView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .pointerStyle(.link)
+                .linkPointer()
                 .help(status.mode == .done ? "Got it: stop the green, you've seen that everything finished"
                                            : "Got it: stop the amber glow without opening the session")
                 .accessibilityLabel("Got it")
             }
+            if moon { headerMoon(list) }
         }
         .fixedSize()
+    }
+
+    /// The header's moon: how many sessions are snoozed, none of them listed.
+    @ViewBuilder private func headerMoon(_ list: FloatingRows) -> some View {
+        snoozedChip(list.snoozed, height: 18)
+            .font(.system(size: 11, weight: .semibold).monospacedDigit())
     }
 
     private func chipTitle(_ kind: RowFilter, _ n: Int) -> String {
@@ -4927,7 +6389,7 @@ struct FloatingView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .pointerStyle(.link)
+        .linkPointer()
         .help(selected ? "Show all sessions" : "Show only: \(chipTitle(kind, n))")
         .accessibilityLabel(selected ? "Showing only \(chipTitle(kind, n)); show all" : "Show only \(chipTitle(kind, n))")
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -5001,6 +6463,7 @@ struct FloatingView: View {
                 .contentShape(Rectangle())
         }
         .menuStyle(.button)
+        .linkPointer()
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
@@ -5022,6 +6485,9 @@ struct FloatingView: View {
     /// The coordinate space chips, marks and bar items report their places in.
     private static let chipSpace = "chips"
     static let maxChips = 6
+    /// Places in the strip kept for finished sessions, so one that just
+    /// finished is a click away even with many running.
+    static let keptForFinished = 2
     static let maxDots = 12
     static let hoverCardWidth: CGFloat = 290
 
@@ -5047,11 +6513,18 @@ struct FloatingView: View {
     }
 
     /// The strip's sessions: running, waiting on you, then ready for review,
-    /// at most `maxChips`; the rest only counted.
-    static func stripRows(_ list: FloatingRows) -> (shown: [Row], more: Int) {
+    /// then the finished ones, newest first: at most `maxChips` in all, with
+    /// up to `keptForFinished` places kept for finished ones. When they don't
+    /// all fit, the ones waiting on you win, then review, then running; the
+    /// rest of each are only counted.
+    static func stripRows(_ list: FloatingRows) -> (shown: [Row], more: Int, finished: [Row], moreFinished: Int) {
         let g = Compact(list)
-        let rows = g.running + g.waiting + g.review
-        return (Array(rows.prefix(maxChips)), max(0, rows.count - maxChips))
+        let active = g.running + g.waiting + g.review
+        let room = maxChips - min(g.finished.count, keptForFinished)
+        let picked = Set((g.waiting + g.review + g.running).prefix(room).map(\.id))
+        let shown = active.filter { picked.contains($0.id) }
+        let finished = Array(g.finished.prefix(maxChips - shown.count))
+        return (shown, active.count - shown.count, finished, g.finished.count - finished.count)
     }
 
     /// The dots' sessions in groups (running, waiting on you, review,
@@ -5095,13 +6568,13 @@ struct FloatingView: View {
                            answer: answerFromCards && answer != nil ? { label in answer?(row, label) } : nil,
                            warm: answerFromCards ? warm : nil,
                            answering: answers.answering?.row == row.id ? answers.answering?.label : nil,
-                           note: answers.notes[row.id])
+                           note: answers.notes[row.id], hideButton: false)
             } else {
                 CompactRow(row: row, now: model.now, open: open, responseShown: openResponse == row.id,
-                           toggleResponse: row.group == .running ? nil : { toggleResponse(row.id) })
+                           toggleResponse: row.group == .running ? nil : { toggleResponse(row.id) }, hideButton: false)
                     .padding(4)
             }
-            if SessionSnoozes.snoozable(row) { snoozeButtons(row) }
+            if SessionSnoozes.snoozable(row) || SessionHides.hideable(row) { cardActions(row) }
         }
         .frame(width: Self.hoverCardWidth, alignment: .leading)
         .background { surface(RoundedRectangle(cornerRadius: 12, style: .continuous)) }
@@ -5121,14 +6594,60 @@ struct FloatingView: View {
             }
     }
 
-    /// "Snooze 1h 3h Tomorrow" under a hover card: out of the strip and the
-    /// counts until then, or until the session moves on.
-    private func snoozeButtons(_ row: Row) -> some View {
+    /// "Snooze 1h 3h Tomorrow" and "Hide" under a hover card: out of the
+    /// strip and the counts until then, or until the session next changes.
+    private func cardActions(_ row: Row) -> some View {
         let p = palette
         return HStack(spacing: 5) {
-            Image(systemName: "moon.zzz").font(.system(size: 10, weight: .semibold))
-            Text("Snooze")
-            ForEach(SnoozeChoice.allCases) { choice in
+            if SessionSnoozes.snoozable(row) {
+                // The word "Snooze" goes first when Hide needs the room.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "moon.zzz").font(.system(size: 10, weight: .semibold))
+                        Text("Snooze")
+                        snoozeChoices(row)
+                    }
+                    HStack(spacing: 5) {
+                        Image(systemName: "moon.zzz").font(.system(size: 10, weight: .semibold))
+                            .accessibilityLabel("Snooze")
+                        snoozeChoices(row)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            if SessionHides.hideable(row) {
+                Button {
+                    hovered = nil
+                    model.hide(row)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "eye.slash").font(.system(size: 9.5, weight: .semibold))
+                        Text("Hide")
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 20)
+                    .background(Capsule().fill(Color.primary.opacity(contrast ? 0.2 : 0.09)))
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(contrast ? 0.6 : 0)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.primary)
+                .fixedSize()
+                .help("Hide until it next updates")
+                .backgroundHint("Hide until it next updates")
+                .linkPointer()
+                .testFrame("hide:\(row.id)")
+            }
+        }
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(p.time)
+        .padding(.horizontal, 12)
+        .padding(.top, 2)
+        .padding(.bottom, 9)
+    }
+
+    private func snoozeChoices(_ row: Row) -> some View {
+        ForEach(SnoozeChoice.allCases) { choice in
                 Button {
                     hovered = nil
                     model.snooze(row, until: choice.until(from: Date()))
@@ -5143,14 +6662,9 @@ struct FloatingView: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(Color.primary)
                 .help("Snooze " + snoozeWhen(choice.until(from: model.now), now: model.now))
+                .linkPointer()
                 .testFrame("snooze:\(row.id):\(choice.rawValue)")
-            }
         }
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(p.time)
-        .padding(.horizontal, 12)
-        .padding(.top, 2)
-        .padding(.bottom, 9)
     }
 
     /// The snoozed sessions as a moon and a count; its menu wakes them.
@@ -5181,6 +6695,7 @@ struct FloatingView: View {
                 .contentShape(Capsule())
             }
             .menuStyle(.button)
+            .linkPointer()
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
@@ -5214,6 +6729,7 @@ struct FloatingView: View {
         }
         .buttonStyle(.plain)
         .help("Back to the list")
+        .linkPointer()
         .accessibilityLabel("Back to the list")
     }
 
@@ -5222,35 +6738,31 @@ struct FloatingView: View {
     }
 
     /// Sessions as one line of chips, for the black bar above a movie: running,
-    /// then waiting, then ready for review; finished ones as a count. The
-    /// pointer on a chip shows its card underneath; a click opens it.
+    /// then waiting, then ready for review, then finished. The pointer on a
+    /// chip shows its card underneath; a click opens it.
     private func strip(_ list: FloatingRows) -> some View {
         let p = palette
-        let (shown, more) = Self.stripRows(list)
-        let finished = Compact(list).finished.count
+        let (shown, more, finished, moreFinished) = Self.stripRows(list)
         let trailing = layout.trailing
-        let card = hovered.flatMap { id in shown.first { $0.id == id } }
+        let card = hovered.flatMap { id in (shown + finished).first { $0.id == id } }
         return VStack(alignment: trailing ? .trailing : .leading, spacing: 6) {
             if let card, layout.upward { placedCard(card, trailing: trailing) }
             HStack(spacing: 4) {
                 backToList(LimboMark(size: 15).padding(.leading, 5).padding(.trailing, 2).frame(height: 32))
                 spotDivider(14)
-                if shown.isEmpty && finished == 0 {
+                if shown.isEmpty && finished.isEmpty {
                     Text("All caught up").foregroundStyle(p.time).padding(.horizontal, 4)
                 }
                 ForEach(shown) { chip($0) }
                 if more > 0 { Text("+\(more)").foregroundStyle(p.time).padding(.horizontal, 4) }
-                if finished > 0 {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark").font(.system(size: 9, weight: .heavy)).foregroundStyle(p.done)
-                        Text("\(finished)")
-                    }
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
-                    .background(Capsule().fill(Color.primary.opacity(0.07)))
-                    .help(finished == 1 ? "1 finished" : "\(finished) finished")
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(finished == 1 ? "1 finished" : "\(finished) finished")
+                if !shown.isEmpty && !finished.isEmpty { spotDivider(14) }
+                ForEach(finished) { chip($0) }
+                if moreFinished > 0 {
+                    Text("+\(moreFinished)")
+                        .foregroundStyle(p.time)
+                        .padding(.horizontal, 4)
+                        .help(moreFinished == 1 ? "1 more finished" : "\(moreFinished) more finished")
+                        .accessibilityLabel(moreFinished == 1 ? "1 more finished" : "\(moreFinished) more finished")
                 }
                 snoozedChip(list.snoozed)
                 listButton.padding(.trailing, 2)
@@ -5277,7 +6789,8 @@ struct FloatingView: View {
     private func chip(_ row: Row) -> some View {
         let p = palette
         let waiting = row.group == .yourTurn || Self.asks(row)
-        let tint = row.group == .running ? p.running : waiting ? p.needsYou : p.review
+        let finished = !waiting && (row.group == .justFinished || row.group == .done)
+        let tint = row.group == .running ? p.running : waiting ? p.needsYou : finished ? Color.primary : p.review
         return Button { if row.link != nil { open(row) } } label: {
             HStack(spacing: 5) {
                 compactMark(row)
@@ -5292,13 +6805,13 @@ struct FloatingView: View {
             .padding(.leading, 5)
             .padding(.trailing, 9)
             .frame(height: 24)
-            .background(Capsule().fill(tint.opacity(contrast ? 0 : (waiting ? 0.16 : 0.12))))
+            .background(Capsule().fill(tint.opacity(contrast ? 0 : (waiting ? 0.16 : finished ? 0.07 : 0.12))))
             .overlay(Capsule().strokeBorder(waiting ? tint.opacity(0.6)
                                             : Color.primary.opacity(contrast ? 0.6 : 0)))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .pointerStyle(row.link != nil ? .link : nil)
+        .linkPointer(row.link != nil)
         .modifier(hoverSpot(row))
         .tagMenu(row)
         .testFrame("chip:\(row.id)")
@@ -5341,7 +6854,7 @@ struct FloatingView: View {
                             compactMark(row).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .pointerStyle(row.link != nil ? .link : nil)
+                        .linkPointer(row.link != nil)
                         .modifier(hoverSpot(row))
                         .tagMenu(row)
                         .testFrame("dot:\(row.id)")
@@ -5485,7 +6998,7 @@ struct FloatingView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .pointerStyle(row.link != nil ? .link : nil)
+        .linkPointer(row.link != nil)
         .modifier(hoverSpot(row))
         .tagMenu(row)
         .testFrame("bar:\(row.id)")
@@ -5506,7 +7019,7 @@ struct FloatingView: View {
                 columnDivider
                 column("Waiting on you", g.waiting + g.review)
                 columnDivider
-                column("Finished", g.finished + list.snoozed + list.onHold)
+                column("Finished", g.finished + list.onHold)
             }
             .fixedSize(horizontal: false, vertical: true)
             .padding(.bottom, 6)
@@ -5570,6 +7083,7 @@ struct FloatingView: View {
                 .contentShape(Rectangle())
         }
         .menuStyle(.button)
+        .linkPointer()
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
@@ -6824,7 +8338,7 @@ final class FloatingController {
     /// just made in the sparkle menu shows for 4 seconds.
     func updateGlow() {
         glow.configure(style: .saved, color: .saved)
-        let board = Board(rows: model.rows, now: model.now)
+        let board = Board(rows: model.rows.filter(\.startsGlow), now: model.now)
         // A running session you put on hold starts no glow, and its end no green.
         let running = board.running.filter { !$0.tags.contains(SessionTags.onHold) }.count
         let decision = glowDecision(pinned: model.pinned, running: running, wasRunning: wasRunning,
@@ -7035,9 +8549,9 @@ final class FloatingController {
     private func makePanel() -> KeepOnTopPanel {
         let view = FloatingView(model: model,
                                 open: { [weak self] row in
-                                    guard let url = row.openURL else { return }
+                                    guard row.openURL != nil else { return }
                                     self?.model.markOpened(row)
-                                    NSWorkspace.shared.open(url)
+                                    openRow(row)
                                 },
                                 unpin: { [weak self] in self?.hide() },
                                 refit: { [weak self] in self?.fitToContent() },
@@ -8045,6 +9559,8 @@ func writeSnapshot(to path: String, dark: Bool, sample: Bool, expand: Bool, limi
     _ = NSApplication.shared
     // --live: the real turning rings and shimmering status lines, frozen mid-animation.
     staticIndicators = !arguments.contains("--live")
+    forcedHover = argument(after: "--hover-row")
+    forcedHints = arguments.contains("--hint")
     let model = SessionModel()
     let rows = sample ? (arguments.contains("--sample-apps") ? sampleAppRows(now: Date()) : sampleRows(now: Date()))
                       : SessionEngine.scanOnce()
@@ -8208,6 +9724,14 @@ func runAppBench(_ watcher: AppThreadsWatcher, name: String) {
     print(String(format: "reading the list (open, query, close; only when \(name) wrote): %.2f ms", ms(read) / Double(reads)))
     print(String(format: "a tick when \(name) wrote nothing: %.3f ms (%.4f%% of one core at one tick every 2 s)",
                  ms(rest) / Double(ticks), ms(rest) / Double(ticks) / 2000 * 100))
+    if name == "Orca" {
+        let swarm = SwarmAgents()
+        var work: [String: SwarmWork] = [:]
+        let first = clock.measure { work = swarm.work(now: Date()) }
+        let next = clock.measure { for _ in 0..<reads { work = swarm.work(now: Date()) } }
+        print("Antigravity conversations with agents at work: \(work.values.filter { !$0.agents.isEmpty }.count)")
+        print(String(format: "reading the swarm agents: %.2f ms the first time, then %.2f ms", ms(first), ms(next) / Double(reads)))
+    }
     print("reads during \(ticks) ticks: \(max(0, watcher.reads - 1))")
 }
 
@@ -8218,6 +9742,7 @@ func runDump() {
         ("your-turn", board.yourTurn), ("your-turn-older", board.older), ("running", board.running),
         ("just-finished", board.justFinished), ("review", board.review), ("done", board.done),
         ("terminal", board.terminal), ("on-hold", board.onHold), ("snoozed", board.snoozed),
+        ("hidden", board.hidden),
     ]
     for (name, rows) in groups {
         for r in rows {
@@ -8283,6 +9808,191 @@ for (flag, on) in [("--login-item-on", true), ("--login-item-off", false)] where
         FileHandle.standardError.write("Could not change the login item: \(error)\n".data(using: .utf8)!)
         exit(1)
     }
+}
+
+/// Claude project threads, from a made-up web cache written the way Chromium writes one.
+private func runProjectChecks(_ check: (String, Bool) -> Void, now: Date) {
+    func varint(_ n: Int) -> [UInt8] {
+        var n = n, out: [UInt8] = []
+        while n >= 0x80 { out.append(UInt8(n & 0x7f) | 0x80); n >>= 7 }
+        return out + [UInt8(n)]
+    }
+    func little(_ n: UInt64, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(n >> (8 * $0) & 0xff) } }
+    func v8(_ value: Any) -> [UInt8] {
+        switch value {
+        case let s as String: return Array("\"".utf8) + varint(s.utf8.count) + Array(s.utf8)
+        case let b as Bool: return Array((b ? "T" : "F").utf8)
+        case let n as Int: return Array("I".utf8) + varint(n << 1)
+        case let d as Double: return Array("N".utf8) + little(d.bitPattern, 8)
+        case let o as [(String, Any)]:
+            return Array("o".utf8) + o.flatMap { v8($0.0) + v8($0.1) } + Array("{".utf8) + varint(o.count)
+        case let a as [Any]: return Array("A".utf8) + varint(a.count) + a.flatMap(v8) + Array("$".utf8) + [0] + varint(a.count)
+        default: return Array("0".utf8)
+        }
+    }
+    // A record as IndexedDB keeps it: a version, the web page's envelope, the value.
+    func stored(_ value: Any) -> [UInt8] {
+        [7, 0xff, 0x15, 0xfe] + [UInt8](repeating: 0, count: 12) + [0xff, 0x0f] + v8(value)
+    }
+    func key(_ name: String, part: UInt8 = 1) -> [UInt8] {
+        [0, 1, 1, part, 1] + varint(name.utf16.count) + name.utf16.flatMap { [UInt8($0 >> 8), UInt8($0 & 0xff)] }
+    }
+    func log(_ sequence: UInt64, _ entries: [(key: [UInt8], value: [UInt8]?)]) -> [UInt8] {
+        var batch = little(sequence, 8) + little(UInt64(entries.count), 4)
+        for e in entries {
+            batch += [e.value == nil ? 0 : 1] + varint(e.key.count) + e.key
+            if let value = e.value { batch += varint(value.count) + value }
+        }
+        // Split over as many 32 KB blocks as it takes.
+        var out: [UInt8] = [], rest = batch[...], first = true
+        while !rest.isEmpty {
+            let room = 32768 - out.count % 32768 - 7
+            if room <= 0 { out += [UInt8](repeating: 0, count: room + 7); continue }
+            let part = rest.prefix(room)
+            rest = rest.dropFirst(part.count)
+            out += little(0, 4) + little(UInt64(part.count), 2) + [first ? (rest.isEmpty ? 1 : 2) : (rest.isEmpty ? 4 : 3)] + part
+            first = false
+        }
+        return out
+    }
+    func table(_ sequence: UInt64, _ key: [UInt8], _ value: [UInt8]) -> [UInt8] {
+        func block(_ k: [UInt8], _ v: [UInt8]) -> [UInt8] {
+            varint(0) + varint(k.count) + varint(v.count) + k + v + little(0, 4) + little(1, 4)
+        }
+        let data = block(key + little(sequence << 8 | 1, 8), value)
+        let index = block([0xff], varint(0) + varint(data.count))
+        let footer = varint(0) + varint(0) + varint(data.count + 5) + varint(index.count)
+        return data + [0] + little(0, 4) + index + [0] + little(0, 4)
+            + footer + [UInt8](repeating: 0, count: 48 - footer.count)
+    }
+
+    check("snappy: literals and copies", (try? snappyDecompress([11, 8, 97, 98, 99, 2 | 7 << 2, 3, 0])) == Array("abcabcabcab".utf8))
+    check("snappy: a copy from before the start is refused", (try? snappyDecompress([4, 2 | 3 << 2, 9, 0])) == nil)
+    let round = try? V8Reader.value(Array(stored([("a", ["x", 5, true] as [Any]), ("b", 2.5), ("gone", "y")] as [(String, Any)]).dropFirst()),
+                                    skip: ["gone"]) as? [String: Any]
+    check("a stored page value reads back", (round?["a"] as? [Any])?.first as? String == "x" && (round?["a"] as? [Any])?[1] as? Double == 5
+            && round?["b"] as? Double == 2.5 && round?["gone"] == nil)
+    check("one cut short is refused", (try? V8Reader.value(Array(stored("hello").dropFirst().dropLast(2)))) == nil)
+    check("a record's key names its part", indexedDBKey(key("project:chan_1A")[...]).map { $0.part == 3 && $0.name == "project:chan_1A" } == true)
+
+    let iso = ISO8601DateFormatter()
+    func time(_ ago: TimeInterval) -> String { iso.string(from: now.addingTimeInterval(-ago)).replacingOccurrences(of: "Z", with: ".123456Z") }
+    func thread(_ id: String, _ status: String, ago: TimeInterval, body: String = "Please look into it", _ more: [(String, Any)] = []) -> [(String, Any)] {
+        [("id", "cmsg_\(id)"), ("thread_status", status), ("last_reply_at", time(ago)), ("body", body)] + more
+    }
+    func project(read ago: TimeInterval, _ rows: [[(String, Any)]]) -> [(String, Any)] {
+        // Saved just now, whenever it was fetched.
+        [("conversationUuid", "project:chan_1A"), ("writtenAt", now.timeIntervalSince1970 * 1000),
+         ("tree", [("chat", [("rows", [String](repeating: String(repeating: "long ", count: 400), count: 40) as [Any])] as [(String, Any)]),
+                   ("threadList", [("rows", rows as [Any]), ("readAt", (now.timeIntervalSince1970 - ago) * 1000)] as [(String, Any)]),
+                   ("sessions", [("overviewSessionId", "session_C0"), ("sessions", [
+                       [("id", "session_C0"), ("title", "Project coordinator (\"Website\")")] as [(String, Any)],
+                       [("id", "session_S1"), ("title", "Fix the signup form")] as [(String, Any)]] as [Any]),
+                       ("bindings", [["cmsg_run", "session_S1"] as [Any]] as [Any])] as [(String, Any)])] as [(String, Any)])]
+    }
+    let rows = [
+        thread("run", "working", ago: 60),
+        thread("ask", "needs_input", ago: 3600, body: "https://example.com/a?b=c Which plan?", [("bound_sessions", [[("id", "cse_W9")] as [(String, Any)]] as [Any])]),
+        thread("new", "idle", ago: 7200, [("has_unread", true), ("display_name", "Pick a logo")]),
+        thread("old", "idle", ago: 6 * 86400, [("has_unread", true)]),
+        thread("been", "idle", ago: 7200),
+        thread("gone", "resolved", ago: 60),
+        thread("card", "idle", ago: 60, body: "{\"kind\":\"widget\"}", [("thread_holds_only_card_presses", true)]),
+        thread("long", "idle", ago: 30 * 86400),
+    ]
+    let folder = NSTemporaryDirectory() + "limbo-projects-\(getpid())"
+    let cache = folder + "/IndexedDB/https_claude.ai_0.indexeddb"
+    let fm = FileManager.default
+    for path in [cache + ".leveldb", cache + ".blob/1/02", folder + "/Session Storage"] {
+        try? fm.createDirectory(atPath: path, withIntermediateDirectories: true)
+    }
+    defer { try? fm.removeItem(atPath: folder) }
+    func write(_ bytes: [UInt8], _ path: String) { try? Data(bytes).write(to: URL(fileURLWithPath: path)) }
+    let visited = "[{\"kind\":\"epitaxy-thread\",\"key\":\"epitaxy-thread:chan_1A/cmsg_been\",\"title\":\"Choose a font\"},"
+        + "{\"kind\":\"code\",\"key\":\"code:local_1\",\"title\":\"Other\"}]"
+    write(log(1, [(Array("map-1-cmdk-navigation-history:x".utf8), visited.utf16.flatMap { little(UInt64($0), 2) })]),
+          folder + "/Session Storage/000001.log")
+    // An older copy in a table, the latest in the log, over several blocks.
+    write(table(3, key("project:chan_1A"), stored(project(read: 900, [thread("stale", "idle", ago: 60)]))), cache + ".leveldb/000002.ldb")
+    // Beside it, the same name in another store: its dates, no threads.
+    let dates: [UInt8] = [0, 1, 2] + key("project:chan_1A").dropFirst(3)
+    write(log(10, [(key("project:chan_1A"), stored(project(read: 60, rows))),
+                   (dates, stored([("conversationUuid", "project:chan_1A"), ("writtenAt", 1.0)] as [(String, Any)])),
+                   (key("secret-thing"), stored("never decoded"))]),
+          cache + ".leveldb/000003.log")
+    let watcher = ClaudeProjectsWatcher(storage: folder)
+    check("a project's threads are read from Claude's cache", watcher.refresh(now: now) && watcher.projects.first?.threads.count == 6)
+    var byId = Dictionary(watcher.rows(now: now).rows.map { (String($0.id.dropFirst("project:cmsg_".count)), $0) }, uniquingKeysWith: { a, _ in a })
+    check("the latest copy counts; resolved threads, cards and ones past a week are left out",
+          Set(byId.keys) == ["run", "ask", "new", "old", "been"])
+    check("a thread Claude saw working just now is running, under its session's title and its project",
+          byId["run"]?.group == .running && byId["run"]?.title == "Fix the signup form" && byId["run"]?.context == "Website")
+    check("one waiting for you needs you; its title leaves out links",
+          byId["ask"]?.group == .yourTurn && byId["ask"]?.ask == "Waiting for your answer" && byId["ask"]?.title == "Which plan?")
+    check("an unread reply is to review, under the thread's own name; an old one is done",
+          byId["new"]?.group == .review && byId["new"]?.title == "Pick a logo"
+              && byId["new"]?.detail == "New reply in Website" && byId["old"]?.group == .done)
+    check("a thread you've been to has the title Claude showed", byId["been"]?.title == "Choose a font" && byId["been"]?.group == .done)
+    check("it opens its project in Claude, and can't be tagged or snoozed",
+          byId["run"]?.source == .project && byId["run"]?.fromOtherApp == true && byId["run"]?.openLabel == "Open Project in Claude"
+              && byId["run"]?.openURL?.absoluteString == "claude://claude.ai/epitaxy/project/chan_1A"
+              && byId["run"].map { !SessionTags.taggable($0) && !SessionSnoozes.snoozable($0) } == true)
+    check("it starts no glow", byId["run"]?.startsGlow == false && Row(id: "local_a1", group: .running, title: "t", context: "", since: now).startsGlow)
+    let refetched = (try? V8Reader.value(Array(stored(project(read: 900, rows)).dropFirst()))).flatMap(projectThreads)
+    check("a copy saved again without a new fetch is no fresher",
+          refetched?.threads.first.map { projectRow($0, project: "Website", title: "t", now: now).group } == .review)
+    check("nor is a question", refetched?.threads.first { $0.id == "cmsg_ask" }.flatMap { projectRow($0, project: "Website", title: "t", now: now).ask }
+            == "Was waiting for your answer when Claude last read Website")
+    let later = watcher.rows(now: now.addingTimeInterval(1200)).rows.first { $0.id == "project:cmsg_run" }
+    check("seen working longer ago, it's to check: neither running nor done",
+          later?.group == .review && later?.detail == "Was working when Claude last read Website")
+
+    // A session on this Mac that works for a thread.
+    let workerRow = Row(id: "local_w9", group: .running, title: "Local session (from a project)", context: "site", since: now, link: "local_w9")
+    let threads = watcher.rows(now: now)
+    let merged = mergeProjects(claude: [workerRow], threads: threads.rows, sessions: threads.sessions, workers: ["local_w9": "W9"])
+    let worker = merged.first { $0.id == "local_w9" }
+    check("a thread worked on this Mac is listed once, as its live session with the thread's title",
+          merged.count == threads.rows.count && worker?.title == "Which plan?" && worker?.context == "Website" && worker?.group == .running
+              && worker?.link == "local_w9" && !merged.contains { $0.id == "project:cmsg_ask" })
+    let named = mergeProjects(claude: [Row(id: "local_w9", group: .done, title: "Compare plans", context: "site", since: now, link: "local_w9")],
+                              threads: threads.rows, sessions: threads.sessions, workers: ["local_w9": "W9"])
+    check("a title of its own is kept", named.first { $0.id == "local_w9" }?.title == "Compare plans")
+    let deskFile = folder + "/local_w9.json"
+    write(Array("{\"sessionId\":\"local_w9\",\"title\":\"t\",\"remoteControlSpawn\":{\"ccrSessionId\":\"cse_W9\",\"projectThreadChild\":true}}".utf8), deskFile)
+    check("its record says which thread's session it is",
+          fileStamp(deskFile).flatMap { parseDeskRecord(path: deskFile, stamp: $0) }?.threadWorker == "W9")
+
+    // A project kept in a file of its own, compressed, and the list of projects.
+    let big = stored(project(read: 30, [thread("run", "idle", ago: 60)])).dropFirst()
+    let packed: [UInt8] = [0xff, 0x11, 0x02] + varint(big.count) + [UInt8(62 << 2)] + little(UInt64(big.count - 1), 3) + big
+    write(packed, cache + ".blob/1/02/201")
+    func list(_ projects: [[(String, Any)]]) -> [UInt8] {
+        stored([("clientState", [("queries", [[("state", [("data", projects as [Any])] as [(String, Any)]),
+                                               ("queryKey", ["cc-project-channels", "org"] as [Any])] as [(String, Any)]] as [Any])] as [(String, Any)])] as [(String, Any)])
+    }
+    write(log(20, [(key("project:chan_1A"), [7, 0xff, 0x11, 0x01, 0, 0]), (key("project:chan_1A", part: 3), [0] + varint(0x201)),
+                   (key("react-query-cache"), list([[("id", "chan_1A"), ("name", "New website")]]))]),
+          cache + ".leveldb/000004.log")
+    check("no more than every 10 seconds", !watcher.refresh(now: now.addingTimeInterval(5)))
+    check("a change is read", watcher.refresh(now: now.addingTimeInterval(11)))
+    byId = Dictionary(watcher.rows(now: now).rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    check("a project kept in a file of its own is read, under the name in your list",
+          byId.count == 1 && byId["project:cmsg_run"]?.group == .done && byId["project:cmsg_run"]?.context == "New website")
+    write(log(30, [(key("react-query-cache"), list([[("id", "chan_1A"), ("name", "New website"), ("archived_at", "2026-01-01T00:00:00Z")]]))]),
+          cache + ".leveldb/000005.log")
+    check("an archived project's threads go", !watcher.refresh(now: now.addingTimeInterval(30)) && watcher.rows(now: now).rows.isEmpty)
+    write(log(40, [(key("project:chan_1A"), nil)]), cache + ".leveldb/000008.log")
+    let dropped = ClaudeProjectsWatcher(storage: folder)
+    dropped.refresh(now: now)
+    check("a project the app dropped goes, though its dates stay", dropped.projects.isEmpty)
+    try? fm.removeItem(atPath: cache + ".leveldb/000008.log")
+    write([1, 2, 3], cache + ".leveldb/000006.log")
+    write([UInt8](repeating: 7, count: 100), cache + ".leveldb/000007.ldb")
+    watcher.refresh(now: now.addingTimeInterval(60))
+    check("files that can't be read are left out", watcher.projects.count == 1)
+    watcher.clear()
+    check("no panel shows: the threads are dropped", watcher.projects.isEmpty)
 }
 
 /// Checks the glow decision, the "needs you" freshness rule, the quiet rule and
@@ -8501,6 +10211,56 @@ func runSelfTest() {
     check("opened only before the turn ended: still ready for review",
           classify(desk: [openedDesk], live: [4242: idleLive], now: now).first?.group == .review)
 
+    // Terminal sessions: Claude Code names them after the folder ("myapp-3f")
+    // and keeps the real title in the transcript.
+    let titleFile = NSTemporaryDirectory() + "limbo-title-\(getpid()).jsonl"
+    let titleLines = [
+        #"{"type":"ai-title","aiTitle":"First topic","sessionId":"s"}"#,
+        #"{"parentUuid":"p","type":"user","message":{"role":"user","content":"mentions {\"type\":\"ai-title\"} inline"}}"#,
+        #"{"type":"ai-title","aiTitle":"GitHub bot user audit","sessionId":"s"}"#,
+        #"{"parentUuid":"p","type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
+    ]
+    try? (titleLines.joined(separator: "\n") + "\n").write(toFile: titleFile, atomically: true, encoding: .utf8)
+    check("a transcript's latest title is read", transcriptTitle(path: titleFile) == "GitHub bot user audit")
+    try? (titleLines[3] + "\n").write(toFile: titleFile, atomically: true, encoding: .utf8)
+    check("a transcript without a title has none", transcriptTitle(path: titleFile) == nil)
+    try? FileManager.default.removeItem(atPath: titleFile)
+    let termLive = LiveRecord(pid: 4343, key: "4343:1", name: "myapp-3f", status: "busy", waitingFor: nil,
+                              started: now.addingTimeInterval(-600), statusSince: now.addingTimeInterval(-60),
+                              hostId: nil, cwd: "/tmp/documents", cliSessionId: "c2", nameIsDerived: true)
+    check("a terminal session shows its title",
+          classify(desk: [], live: [4343: termLive], now: now, titles: [4343: "GitHub bot user audit"]).first?.title
+              == "GitHub bot user audit")
+    check("without one, its name",
+          classify(desk: [], live: [4343: termLive], now: now).first?.title == "myapp-3f")
+
+    // Herdr: a terminal session under herdr-core opens there.
+    let tree: [pid_t: pid_t] = [100: 90, 90: 80, 80: 1, 200: 190, 190: 1]
+    let exes: [pid_t: String] = [100: "/usr/local/bin/claude", 90: "/bin/zsh",
+                                 80: "/Applications/Example/Herdr Core.app/Contents/MacOS/herdr-core",
+                                 200: "/usr/local/bin/claude", 190: "/bin/zsh"]
+    let hosted = herdrCore(running: 100, parent: { tree[$0] }, path: { exes[$0] ?? "" })
+    check("a session under herdr-core is in Herdr, with its chain below the core",
+          hosted?.core.hasSuffix("/herdr-core") == true && hosted?.chain == [100, 90])
+    check("one under a plain terminal isn't", herdrCore(running: 200, parent: { tree[$0] }, path: { exes[$0] ?? "" }) == nil)
+    check("Herdr's terminal is found by its shell or the program in front",
+          herdrTerminalRuns(["pid": 90, "foreground": ["pid": 100]], chain: [100, 90])
+              && herdrTerminalRuns(["pid": 55, "foreground": ["pid": 100]], chain: [100, 90])
+              && !herdrTerminalRuns(["pid": 70, "foreground": ["pid": 71]], chain: [100, 90]))
+    check("only plain terminal addresses are passed to Herdr",
+          isHerdrAddress("t7") && isHerdrAddress("box/t7") && !isHerdrAddress("t1 --x") && !isHerdrAddress(""))
+    var herdrLive = termLive
+    herdrLive.inHerdr = true
+    let herdrRow = classify(desk: [], live: [4343: herdrLive], now: now).first
+    check("a session Herdr runs switches to Herdr",
+          herdrRow?.link == "herdr-pid:4343" && herdrRow?.linkApp == .herdr && herdrRow?.openLabel == "Switch to Herdr"
+              && herdrRow?.source == .claude && herdrRow?.terminal == true && !SessionTags.taggable(herdrRow!))
+    check("one in another terminal still can't be opened",
+          classify(desk: [], live: [4343: termLive], now: now).first?.link == nil)
+
+    // Claude project threads.
+    runProjectChecks(check, now: now)
+
     // Links in a reply: only web links stay links.
     func links(_ s: String) -> [String] {
         ResponseDrawer.markdown(cleanReply([s]) ?? "").runs.compactMap { $0.link?.absoluteString }
@@ -8551,7 +10311,20 @@ func runSelfTest() {
                                                                      context: "", since: Date()) }, now: Date()),
                              now: Date(), within: 86400, finishedWithin: 7200)
     let stripped = FloatingView.stripRows(crowd)
-    check("the strip shows six chips and counts the rest", stripped.shown.count == 6 && stripped.more == 3)
+    check("the strip shows six chips, two of them finished, and counts the rest",
+          stripped.shown.count == 4 && stripped.more == 5 && stripped.finished.count == 2 && stripped.moreFinished == 7)
+    let fewRunning = FloatingRows(board: Board(rows: [many[0]] + many.prefix(3).map {
+                                      Row(id: $0.id + "d", group: .done, title: $0.title, context: "", since: Date()) },
+                                                now: Date()),
+                                  now: Date(), within: 86400, finishedWithin: 7200)
+    let fewStripped = FloatingView.stripRows(fewRunning)
+    check("with room, every finished session is a chip in the strip",
+          fewStripped.shown.count == 1 && fewStripped.finished.count == 3 && fewStripped.moreFinished == 0)
+    let appsStrip = FloatingView.stripRows(FloatingRows(board: Board(rows: sampleAppRows(now: Date()), now: Date()),
+                                                        now: Date(), within: 86400, finishedWithin: 7200))
+    check("in a full strip, the sessions waiting on you win over running ones, shown in order",
+          appsStrip.shown.map(\.id) == ["local_a3", "cursor:a5", "local_a1", "cursor:a2"] && appsStrip.more == 3
+              && appsStrip.finished.map(\.id) == ["codex:a8", "agy:a9"])
     let dotted = FloatingView.dotGroups(crowd)
     check("the dots show twelve marks and count the rest",
           dotted.groups.joined().count == FloatingView.maxDots && dotted.more == 18 - FloatingView.maxDots)
@@ -8810,6 +10583,17 @@ func runSelfTest() {
           agyRunning?.group == .running && agyRunning?.context == "web-app"
               && agyRunning.map { abs($0.since.timeIntervalSince(now.addingTimeInterval(-200))) < 0.01 } == true
               && agyRunning?.lastOutput.map { $0.timeIntervalSince1970.truncatingRemainder(dividingBy: 60) == 0 } == true)
+    var agyLagging = agyConversations.first { $0.id == "a-run" }
+    agyLagging?.modified = now.addingTimeInterval(-4000)
+    agyLagging?.written = now.addingTimeInterval(-20)
+    let agyLagRow = agyLagging.flatMap { antigravityRow($0, appStarted: now.addingTimeInterval(-3600)) }
+    check("a run the list last noted an hour ago, whose own database was written just now, isn't quiet",
+          agyLagRow?.group == .running && agyLagRow?.quiet(now: now) == nil
+              && agyLagRow?.lastOutput.map { now.timeIntervalSince($0) < 90 } == true)
+    agyLagging?.written = nil
+    check("with nothing newer, the list's time stands: quiet, or cut short before Antigravity started",
+          agyLagging.flatMap { antigravityRow($0, appStarted: now.addingTimeInterval(-5000)) }?.quiet(now: now) != nil
+              && agyLagging.flatMap { antigravityRow($0, appStarted: now.addingTimeInterval(-3600)) }?.group == .done)
     check("it's Antigravity's, switches to it, and can't be tagged or snoozed",
           agyRunning?.source == .antigravity && agyRunning?.openLabel == "Switch to Antigravity"
               && agyRunning.map { !SessionTags.taggable($0) && !SessionSnoozes.snoozable($0) } == true)
@@ -8908,6 +10692,98 @@ func runSelfTest() {
               .first?.link == nil)
     for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: orcaDb + suffix) }
 
+    // Swarm agents: under Orca's Antigravity threads, from the command-line agent's own list.
+    let swarmDb = NSTemporaryDirectory() + "limbo-swarm-\(getpid()).db"
+    for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: swarmDb + suffix) }
+    func swarmRow(_ id: String, name: String = "", parent: String = "", status: String, background: Int = 0, killed: Int = 0) -> String {
+        "INSERT INTO conversation_summaries VALUES ('\(id)', '2026-01-02 03:04:05.000006+00:00', 'CASCADE_RUN_STATUS_\(status)', '\(name)', '\(parent)', \(background), \(killed));"
+    }
+    var swarmSetup: OpaquePointer?
+    _ = sqlite3_open(swarmDb, &swarmSetup)
+    let swarmSQL = [
+        "PRAGMA journal_mode = WAL;",
+        "CREATE TABLE conversation_summaries (conversation_id text, last_modified_time datetime NOT NULL, status text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false, PRIMARY KEY (conversation_id));",
+        swarmRow("bot", status: "IDLE"),
+        swarmRow("s-run", name: "test-runner", parent: "bot", status: "RUNNING"),
+        swarmRow("s-wait", name: "lint-check", parent: "bot", status: "IDLE", background: 1),
+        swarmRow("s-idle", name: "docs", parent: "bot", status: "IDLE"),
+        swarmRow("s-deep", name: "log-reader", parent: "s-run", status: "BUSY"),
+        swarmRow("s-killed", name: "stopped", parent: "bot", status: "RUNNING", killed: 1),
+        swarmRow("s-cut", name: "cut-short", parent: "bot", status: "RUNNING"),
+        swarmRow("solo", status: "RUNNING"),
+        swarmRow("server", status: "IDLE", background: 1),
+    ]
+    for sql in swarmSQL { _ = sqlite3_exec(swarmSetup, sql, nil, nil, nil) }
+    sqlite3_close(swarmSetup)
+    let swarmRuns = readAgyRuns(database: swarmDb) ?? []
+    check("the command-line agent's list: swarm agents, and conversations that run, even with its log gone",
+          Set(swarmRuns.map(\.id)) == ["s-run", "s-wait", "s-idle", "s-deep", "s-killed", "s-cut", "solo"])
+    check("no list at all is no agents; one that can't be read is an error",
+          readAgyRuns(database: swarmDb + "-none") == [] && readAgyRuns(database: NSTemporaryDirectory()) == nil)
+    let swarmOpen = open(swarmDb, O_RDONLY)
+    let openSuffix = "/" + (swarmDb as NSString).lastPathComponent
+    let heldOpen = heldFiles(getpid()) { $0.hasSuffix(openSuffix) }
+    close(swarmOpen)
+    check("a file a process holds open is found, and only while it does",
+          heldOpen.count == 1 && heldFiles(getpid()) { $0.hasSuffix(openSuffix) }.isEmpty)
+    let agyStart = now.addingTimeInterval(-3600)
+    let swarmHeld = Dictionary(uniqueKeysWithValues: ["bot", "s-run", "s-wait", "s-idle", "s-deep", "s-killed", "solo", "server"]
+        .map { ($0, agyStart) })
+    let swarmAt = swarmWork(swarmRuns, held: swarmHeld) { $0 == "s-wait" ? now.addingTimeInterval(-30) : now.addingTimeInterval(-400) }
+    check("an agent that runs, or waits on its command, works for the conversation that started it, and one it started too",
+          swarmAt["bot"]?.agents == ["lint-check", "log-reader", "test-runner"])
+    check("one that's idle or stopped doesn't work",
+          swarmWork(swarmRuns, held: ["s-idle": agyStart, "s-killed": agyStart]) { _ in now }.isEmpty)
+    check("nor one cut short, though a newer process has opened its conversation",
+          swarmWork(swarmRuns, held: ["s-cut": agyStart]) { _ in agyStart.addingTimeInterval(-5) }.isEmpty
+              && swarmWork(swarmRuns, held: ["s-cut": agyStart]) { _ in nil }.isEmpty
+              && swarmWork(swarmRuns, held: ["s-cut": agyStart]) { _ in agyStart.addingTimeInterval(5) }["bot"]?.agents == ["cut-short"])
+    let emptyLog = swarmDb + "-log", oldWrite = now.addingTimeInterval(-900)
+    FileManager.default.createFile(atPath: emptyLog, contents: Data("x".utf8), attributes: [.modificationDate: oldWrite])
+    try? FileManager.default.setAttributes([.modificationDate: oldWrite], ofItemAtPath: emptyLog)
+    FileManager.default.createFile(atPath: emptyLog + "-wal", contents: Data())
+    let justOpened = conversationWritten(emptyLog)
+    try? Data("y".utf8).write(to: URL(fileURLWithPath: emptyLog + "-wal"))
+    let writtenSince = conversationWritten(emptyLog)
+    check("opening a conversation isn't writing it; its log with something in it is",
+          justOpened.map { abs($0.timeIntervalSince(oldWrite)) < 2 } == true && writtenSince.map { $0 > oldWrite.addingTimeInterval(600) } == true
+              && conversationWritten(emptyLog + "-none") == nil)
+    for suffix in ["", "-wal"] { try? FileManager.default.removeItem(atPath: emptyLog + suffix) }
+    check("a conversation's own turn counts with no agent named; a command it left running doesn't",
+          swarmAt["solo"]?.agents == [] && swarmAt["server"] == nil && swarmAt.count == 2)
+    check("the newest write of those at work is when they last wrote",
+          swarmAt["bot"]?.lastWrite == now.addingTimeInterval(-30))
+    check("agents that start each other in a circle still end somewhere",
+          swarmWork([AgyRun(id: "x", parent: "y", turn: true), AgyRun(id: "y", parent: "x", turn: true)], held: ["x": agyStart, "y": agyStart]) { _ in now }
+              .values.reduce(0) { $0 + $1.agents.count } == 2)
+    check("the line names up to three, and counts the rest and copies of the conversation itself",
+          swarmActivity(["docs"]) == "docs working" && swarmActivity(["docs", "lint"]) == "docs and lint working"
+              && swarmActivity(["a", "b", "c"]) == "a, b and c working" && swarmActivity(["a", "b", "c", "d", "e"]) == "a, b, c and 2 more working"
+              && swarmActivity(["self", "self"]) == "2 agents working" && swarmActivity(["self"]) == "1 agent working"
+              && swarmActivity(["docs", "self"]) == "docs and 1 more working" && swarmActivity([]) == nil)
+    var botThread = OrcaThread(id: "o-bot", agent: "antigravity", name: "Home", prompt: "", workspace: "folder:b1", bot: "Ada",
+                               turnAt: now.addingTimeInterval(-300), outcome: "success", lastActivity: now.addingTimeInterval(-300))
+    check("a bot whose turn settled, with no agent at work, is finished", orcaRow(botThread)?.group == .done)
+    botThread.swarm = swarmAt["bot"]
+    let botRow = orcaRow(botThread)
+    check("one whose agents work runs, named, since its turn settled, and wrote when they last did",
+          botRow?.group == .running && botRow?.title == "Home · Ada" && botRow?.detail == nil
+              && botRow?.activity == "lint-check, log-reader and test-runner working" && botRow?.since == botThread.turnAt
+              && botRow?.lastOutput.map { now.timeIntervalSince($0) < 120 } == true)
+    let swarmTimes = SwarmAgents()
+    var timed = botThread
+    let settledWithAgents = swarmTimes.began(timed, now: now)
+    timed.swarm = nil
+    _ = swarmTimes.began(timed, now: now.addingTimeInterval(10))
+    timed.swarm = swarmAt["bot"]
+    let woke = swarmTimes.began(timed, now: now.addingTimeInterval(60))
+    let stillAwake = swarmTimes.began(timed, now: now.addingTimeInterval(90))
+    timed.turnOpen = true
+    check("agents at work as a turn settles count from then; ones that wake later, from when they were seen to",
+          settledWithAgents == botThread.turnAt && woke == now.addingTimeInterval(60) && stillAwake == woke
+              && swarmTimes.began(timed, now: now.addingTimeInterval(120)) == nil)
+    for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: swarmDb + suffix) }
+
     // Snooze: held until a time you pick, or until the session moves on.
     let snoozeSuite = "limbo-tasks-selftest-snooze"
     let snoozeDefaults = UserDefaults(suiteName: snoozeSuite)!
@@ -8950,6 +10826,7 @@ func runSelfTest() {
     check("snoozed asking rows leave the strip",
           FloatingView.Compact(snoozedList).waiting.isEmpty && FloatingView.stripRows(snoozedList).shown.map(\.id) == ["local_z3"])
     check("Snoozed lists the soonest to wake first", snoozedList.snoozed.map(\.id) == ["local_z1", "local_z2"])
+    check("snoozed sessions aren't listed in the window", !snoozedList.all.contains(where: \.snoozed))
     check("a snooze is kept in the settings", Set(SessionSnoozes.load(snoozeDefaults).byId.keys) == ["local_z1", "local_z2"])
     check("a snooze leaves running rows alone",
           SessionSnoozes(byId: ["local_z3": .init(until: .distantFuture, at: Date())]).apply(to: [busy], now: Date())[0].snoozedUntil == nil)
@@ -8973,9 +10850,71 @@ func runSelfTest() {
     snoozer.snooze(oldAsk, until: Date().addingTimeInterval(3600))
     snoozer.forgetArchived(["local_z4"])
     check("archiving drops its snooze", snoozer.snoozes.byId.isEmpty && Board(rows: snoozer.rows, now: snoozer.now).snoozed.isEmpty)
-    check("the snooze symbols exist", ["moon.zzz", "moon.zzz.fill"].allSatisfy {
+    check("the snooze symbols exist", ["moon.zzz", "moon.zzz.fill", "eye.slash"].allSatisfy {
         NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil })
+    // A finished session can be snoozed too, and comes back to the window's
+    // Finished when it wakes, however long ago it finished.
+    let oldDone = Row(id: "local_z5", group: .done, title: "Tidy the tabs", context: "",
+                      since: Date().addingTimeInterval(-3 * 3600), link: "local_z5")
+    check("a finished Claude session can be snoozed", SessionSnoozes.snoozable(oldDone))
+    snoozer.setRows([oldDone])
+    snoozer.snooze(oldDone, until: Date().addingTimeInterval(-1))
+    snoozer.wakeDue()
+    let wokenDone = FloatingRows(board: Board(rows: snoozer.rows, now: Date()), now: Date(), within: 86400,
+                                 finishedWithin: 7200, woke: snoozer.wokeAt)
+    check("a finished session that wakes is back in the window's Finished, with no amber",
+          wokenDone.finished.map(\.id) == ["local_z5"]
+              && snoozer.freshNeedsYou(Board(rows: snoozer.rows, now: Date())).isEmpty)
     snoozeDefaults.removePersistentDomain(forName: snoozeSuite)
+
+    // Hide: out of the window and the counts until the session next changes.
+    let hideSuite = "limbo-tasks-selftest-hide"
+    let hideDefaults = UserDefaults(suiteName: hideSuite)!
+    hideDefaults.removePersistentDomain(forName: hideSuite)
+    let doneTabs = Row(id: "local_h1", group: .done, title: "Chrome tabs cleanup", context: "",
+                       since: Date().addingTimeInterval(-120), link: "local_h1")
+    let cursorDone = Row(id: "cursor:h2", group: .done, title: "Rename the keys", context: "",
+                         since: Date().addingTimeInterval(-300), link: cursorLinkPrefix + "h2")
+    let askingDone = Row(id: "local_h3", group: .yourTurn, title: "Plan it", ask: "Which order?", context: "",
+                         since: Date().addingTimeInterval(-60), link: "local_h3")
+    let busyHide = Row(id: "local_h4", group: .running, title: "Busy", context: "", since: Date(), link: "local_h4")
+    check("finished, waiting and other apps' rows can be hidden; running ones can't",
+          SessionHides.hideable(doneTabs) && SessionHides.hideable(cursorDone) && SessionHides.hideable(askingDone)
+              && !SessionHides.hideable(busyHide))
+    let hider = SessionModel(defaults: hideDefaults)
+    hider.now = Date()
+    hider.setRows([doneTabs, cursorDone, askingDone, busyHide])
+    hider.hide(doneTabs)
+    hider.hide(cursorDone)
+    hider.hide(askingDone)
+    let hiddenBoard = Board(rows: hider.rows, now: hider.now)
+    let hiddenList = FloatingRows(board: hiddenBoard, now: hider.now, within: 86400, finishedWithin: 7200)
+    check("hidden sessions leave the window, the strip and the counts, and the panel lists them",
+          Set(hiddenBoard.hidden.map(\.id)) == ["local_h1", "cursor:h2", "local_h3"]
+              && hiddenBoard.done.isEmpty && hiddenBoard.yourTurn.isEmpty
+              && hiddenList.all.map(\.id) == ["local_h4"] && hiddenList.snoozed.isEmpty
+              && FloatingView.stripRows(hiddenList).finished.isEmpty && hider.freshNeedsYou(hiddenBoard).isEmpty)
+    check("a hide is kept in the settings",
+          Set(SessionHides.load(hideDefaults).byId.keys) == ["local_h1", "cursor:h2", "local_h3"])
+    // It changes: running again, or a newer turn. Back where it was, and the hide is gone.
+    let tabsAgain = Row(id: "local_h1", group: .running, title: "Chrome tabs cleanup", context: "",
+                        since: Date().addingTimeInterval(1), link: "local_h1")
+    let cursorNewer = Row(id: "cursor:h2", group: .done, title: "Rename the keys", context: "",
+                          since: Date().addingTimeInterval(2), link: cursorLinkPrefix + "h2")
+    hider.setRows([tabsAgain, cursorNewer, askingDone, busyHide])
+    let changedBoard = Board(rows: hider.rows, now: Date().addingTimeInterval(3))
+    check("a hidden session that runs again, or ends a newer turn, comes back",
+          changedBoard.hidden.map(\.id) == ["local_h3"] && Set(changedBoard.running.map(\.id)) == ["local_h1", "local_h4"]
+              && changedBoard.done.map(\.id) == ["cursor:h2"] && Set(hider.hides.byId.keys) == ["local_h3"])
+    hider.unhide(askingDone)
+    check("Show Again brings it back at once", Board(rows: hider.rows, now: Date()).yourTurn.map(\.id) == ["local_h3"])
+    hider.hide(askingDone)
+    hider.forgetArchived(["local_h3"])
+    check("archiving drops its hide", hider.hides.byId.isEmpty)
+    var staleHides = SessionHides(byId: ["gone": Date().addingTimeInterval(-9 * 86400), "kept": Date()])
+    _ = staleHides.prune([], now: Date())
+    check("a hide whose session has left every list is dropped", Set(staleHides.byId.keys) == ["kept"])
+    hideDefaults.removePersistentDomain(forName: hideSuite)
 
     print(failed == 0 ? "all passed" : "\(failed) failed")
     exit(failed == 0 ? 0 : 1)
@@ -9303,6 +11242,89 @@ func runGestureCheck() {
     }
     stripPanel.orderOut(nil)
     snoozeDefaults.removePersistentDomain(forName: snoozeSuite)
+    // Hide from a finished chip's hover card: the session leaves the strip
+    // until it next changes. Own settings, cleared after.
+    let hideSuite = "limbo-tasks-gesture-hide"
+    let hideDefaults = UserDefaults(suiteName: hideSuite)!
+    hideDefaults.removePersistentDomain(forName: hideSuite)
+    let hideModel = SessionModel(defaults: hideDefaults)
+    hideModel.setRows(sampleRows(now: Date()).filter { $0.snoozedUntil == nil })
+    let hideHost = FirstClickHostingView(rootView: FloatingView(model: hideModel, open: { _ in }, unpin: {},
+                                                               glow: nil, layout: FloatingLayout(chosen: .strip),
+                                                               initialHover: "local_s8"))
+    hideHost.frame = NSRect(origin: .zero, size: hideHost.fittingSize)
+    let hidePanel = KeepOnTopPanel(contentRect: hideHost.frame, styleMask: [.borderless, .nonactivatingPanel],
+                                   backing: .buffered, defer: false)
+    hidePanel.contentView = hideHost
+    hidePanel.setFrameOrigin(NSPoint(x: -6000, y: -4000))
+    hidePanel.orderFrontRegardless()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    hideHost.frame = NSRect(origin: .zero, size: hideHost.fittingSize)
+    hidePanel.setContentSize(hideHost.frame.size)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    if let button = testFrames["hide:local_s8"] {
+        let at = NSPoint(x: button.midX, y: hideHost.frame.height - button.midY)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [],
+                                           timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: hidePanel.windowNumber, context: nil, eventNumber: 0,
+                                           clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+            hidePanel.sendEvent(event)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        let left = FloatingView.stripRows(FloatingRows(board: Board(rows: hideModel.rows, now: Date()), now: Date(),
+                                                       within: 86400, finishedWithin: 7200))
+        check("a finished chip's Hide button hides it until it changes",
+              hideModel.hides.byId["local_s8"] != nil && !(left.shown + left.finished).contains { $0.id == "local_s8" },
+              "(finished chips \(left.finished.map(\.id)))")
+    } else {
+        check("a finished chip's Hide button hides it until it changes", false, "(button not found)")
+    }
+    hidePanel.orderOut(nil)
+    hideDefaults.removePersistentDomain(forName: hideSuite)
+    // Hide on a row in the list, under the pointer (drawn as if hovered): one click.
+    let rowHideSuite = "limbo-tasks-gesture-row-hide"
+    let rowHideDefaults = UserDefaults(suiteName: rowHideSuite)!
+    rowHideDefaults.removePersistentDomain(forName: rowHideSuite)
+    let rowHideModel = SessionModel(defaults: rowHideDefaults)
+    rowHideModel.setRows(sampleRows(now: Date()).filter { $0.snoozedUntil == nil })
+    forcedHover = "local_s8"
+    let rowHost = FirstClickHostingView(rootView: FloatingView(model: rowHideModel, open: { opened.append($0.id) }, unpin: {},
+                                                              glow: nil, layout: FloatingLayout()))
+    rowHost.frame = NSRect(origin: .zero, size: rowHost.fittingSize)
+    let rowPanel = KeepOnTopPanel(contentRect: rowHost.frame, styleMask: [.borderless, .nonactivatingPanel],
+                                  backing: .buffered, defer: false)
+    rowPanel.contentView = rowHost
+    rowPanel.setFrameOrigin(NSPoint(x: -6000, y: -3000))
+    rowPanel.orderFrontRegardless()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    rowHost.frame = NSRect(origin: .zero, size: rowHost.fittingSize)
+    rowPanel.setContentSize(rowHost.frame.size)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    let openedBefore = opened
+    if let button = testFrames["row-hide:local_s8"] {
+        let at = NSPoint(x: button.midX, y: rowHost.frame.height - button.midY)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [],
+                                           timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: rowPanel.windowNumber, context: nil, eventNumber: 0,
+                                           clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+            rowPanel.sendEvent(event)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        let listed = FloatingRows(board: Board(rows: rowHideModel.rows, now: Date()), now: Date(), within: 86400,
+                                  finishedWithin: 7200).all.map(\.id)
+        check("a row's Hide button hides it in one click, without opening it",
+              rowHideModel.hides.byId["local_s8"] != nil && !listed.contains("local_s8") && opened == openedBefore,
+              "(listed \(listed), opened \(opened))")
+    } else {
+        check("a row's Hide button hides it in one click, without opening it", false, "(button not found)")
+    }
+    forcedHover = nil
+    rowPanel.orderOut(nil)
+    rowHideDefaults.removePersistentDomain(forName: rowHideSuite)
     // New Tag…: the box takes the keyboard without making Limbo the active app,
     // and Return adds what was typed; Esc adds nothing.
     let prompt = TagPrompt()
@@ -9379,9 +11401,35 @@ if arguments.contains("--antigravity-bench") {
     runAppBench(AppThreadsWatcher.antigravity(), name: "Antigravity")
     exit(0)
 }
+if arguments.contains("--project-bench") {
+    for (name, again) in [("everything decoded", true), ("nothing of it changed", false)] {
+        var watcher = ClaudeProjectsWatcher()
+        if !again { watcher.refresh() }
+        for _ in 0..<5 {
+            if again { watcher = ClaudeProjectsWatcher() } else { watcher.clear() }
+            let start = DispatchTime.now().uptimeNanoseconds
+            watcher.refresh()
+            let count = watcher.rows(now: Date()).rows.count
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            print(String(format: "%@: %.1f ms, %d threads", name, ms, count))
+        }
+    }
+    exit(0)
+}
 if arguments.contains("--dump") {
     runDump()
     exit(0)
+}
+if let id = argument(after: "--open") {
+    // Opens one row the way a click does: pid:<pid> for a terminal session, local_<id> for a desktop one.
+    guard let row = SessionEngine.scanOnce().first(where: { $0.id == id }), row.openURL != nil else {
+        print("no openable row \(id)")
+        exit(1)
+    }
+    print("\(row.openLabel): \(row.id)")
+    openRow(row)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { exit(0) }
+    RunLoop.main.run()
 }
 if let cycles = argument(after: "--bench-panel").flatMap(Int.init) {
     runPanelBench(cycles: cycles, reuse: !arguments.contains("--fresh"), real: arguments.contains("--real"),

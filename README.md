@@ -23,7 +23,7 @@ A small Mac app, in [tasks/main.swift](tasks/main.swift), that shows your agent 
 - **Glows** on the window's edge: amber when a session needs you, green when everything has finished, so you can stay in one task and still notice the others.
 - **The menu bar** shows the counts, with a panel listing every session from the last week.
 
-<p align="center"><img src="docs/images/limbo-tasks/strip.png" width="820" alt="The strip: one chip per session, led by its app's icon, with the card of the chip the pointer is on underneath"></p>
+<p align="center"><img src="docs/images/limbo-tasks/strip.png" width="820" alt="The strip: chips for running sessions and the ones waiting on you, then finished ones after a thin line, each led by its app's icon, with the card of the chip the pointer is on underneath"></p>
 
 It does not need the Go watcher below. The screenshots use the app's built-in made-up sessions (`--sample`; the first, the strip, Aurora and light mode add the other apps' with `--sample-apps`).
 
@@ -47,9 +47,11 @@ A stable signing identity keeps macOS's Accessibility permission (used by Answer
 | **ChatGPT threads** | Codex threads in the ChatGPT app, running or just finished, beside Claude's sessions. |
 | **Cursor threads** | Cursor's agent threads, running, waiting on you, or finished, beside Claude's sessions. |
 | **Antigravity conversations** | Antigravity's agent conversations, running or finished, beside Claude's sessions. |
-| **Orca threads** | The agent threads open in Orca (Claude, Codex, Antigravity…), running or finished, beside Claude's sessions. |
+| **Orca threads** | The agent threads open in Orca (Claude, Codex, Antigravity…), running or finished, beside Claude's sessions; an Antigravity bot's swarm agents are named on its row. |
+| **Claude project threads** | The threads of your Claude projects, as of when Claude last read them, beside Claude's sessions. |
 | **Tags** | On hold, Awaiting manual review, or your own; four tag styles. |
 | **Snooze** | Put a session away for an hour, three hours or until tomorrow morning; it comes back by itself. |
+| **Hide** | Put any app's session or thread away until it next updates: it runs again or ends a new turn. |
 | **Menu bar** | The Claude mark with the number of sessions running and a speech bubble with the number waiting for you. |
 | **Menu bar panel** | Every session from the last 7 days in groups: Running, Your turn, Just finished, Ready for review, Snoozed, On hold, Done, In a terminal. |
 
@@ -57,7 +59,7 @@ A stable signing identity keeps macOS's Accessibility permission (used by Answer
 
 A small window with the running sessions, the ones waiting for you or ready for review, and ones finished in the last 2 hours; the pin in the menu bar panel opens it. It stays above other windows, full-screen videos and games included, on every Space, and never takes keyboard focus, so it never interrupts what you type.
 
-- **Sections:** small capital headings with a count and a hairline: Waiting on you, Running, Needs you, Ready for review, Finished, Snoozed, On hold.
+- **Sections:** small capital headings with a count and a hairline: Waiting on you, Running, Needs you, Ready for review, Finished, On hold. Snoozed sessions aren't listed: a moon in the header counts them (see [Snooze](#snooze)).
 - **Look:** the system's glass background, like other macOS windows and alerts, darkened in Dark Mode the way Control Center's panels are (the blurred material before macOS 26), Apple's rounded system font, 16-point corners, a light blue backing behind running sessions, stronger titles for sessions still going, one line per finished session.
 - **A mark per state,** told apart by shape as well as colour: a turning blue ring (running), an hourglass (running but nothing written for 10 minutes), an exclamation (needs you), an eye (ready for review), a check (finished), a moon (snoozed), a pause mark (on hold). Every time uses one short style: "4m 12s" ticking for running sessions, "6m", "18h", "now" for the rest.
 - **Running sessions** show what they are doing now, like Claude's own status line ("Thinking", the command being run, the file being edited), with a light band sweeping across it. A session between turns that still has background tasks running shows "2 background tasks running" and counts as running.
@@ -74,7 +76,7 @@ A small window with the running sessions, the ones waiting for you or ready for 
 The layout button in the window's header (and the right-click menu of the layouts without a header) picks the window's shape. The horizontal ones fit in the black bar above or below a widescreen movie, so they never cover what you're watching:
 
 - **List** (default): the window at the top of this page.
-- **Strip** (shown above): one line of chips, one per session (running, waiting, then ready for review, at most six), with how long ago, and finished ones as a count. Point at a chip for its card (its question and buttons, or its row) underneath, or above it in the lower half of the screen; click to open it.
+- **Strip** (shown above): one line of chips, one per session, with how long ago: running, waiting, ready for review, then, after a thin line, the ones finished in the last 2 hours, newest first, so a session that just finished is one click away. At most six show, with two places kept for finished ones; when they don't all fit, the ones waiting on you win over the others, and the rest are counted ("+3"). Point at a chip for its card (its question and buttons, or its row) underneath, or above it in the lower half of the screen; click to open it.
 - **Bar:** a thin bar across the whole bottom of the screen, with what running sessions are doing and the first tag of the others. Cards open above it.
 - **Dots:** the smallest: one mark per session, in groups. Point at one for its card.
 - **Columns:** wide and short, with Running, Needs you and Finished side by side; drag its sides to resize it.
@@ -125,7 +127,7 @@ Codex threads open in the ChatGPT app show beside Claude's sessions, led by Chat
 - They are read only while the keep-on-top window or the menu bar panel shows, and the menu bar's counts stay Claude's.
 - Only threads you started: Codex's own agents, reviewers and voice sessions are left out. Ordinary ChatGPT chats aren't on disk in a readable form, so they can't show.
 - A thread waiting for your approval shows as running: Codex doesn't write that down, the same as Claude's mid-turn permission prompts.
-- They can't be tagged or snoozed.
+- They can't be tagged or snoozed, but they can be [hidden](#hide).
 
 #### Cursor threads
 
@@ -134,7 +136,7 @@ Cursor's agent threads from the last week show, led by Cursor's icon, while Curs
 - They are read only while the keep-on-top window or the menu bar panel shows, and the menu bar's counts stay Claude's.
 - Archived threads, subagents' threads and unsent drafts are left out.
 - A run that began before Cursor last started was cut short, so it shows as finished.
-- They can't be tagged or snoozed.
+- They can't be tagged or snoozed, but they can be [hidden](#hide).
 
 #### Antigravity conversations
 
@@ -142,10 +144,11 @@ Antigravity's agent conversations from the last week show, led by Antigravity's 
 
 - They are read only while the keep-on-top window or the menu bar panel shows, and the menu bar's counts stay Claude's.
 - Archived conversations and subagents' conversations are left out. Antigravity marks an archive only in the conversation's note (`~/.gemini/antigravity/annotations/<id>.pbtxt`), so those notes are read too, and watched, so an archived conversation goes within a tick.
+- Antigravity's list notes when a conversation last changed only now and then, and can lag a run by an hour, so for a running one the time its own database (`~/.gemini/antigravity/conversations/<id>.db`) was last written counts too: it gets the hourglass only when that, too, is 10 minutes old. Its steps aren't read.
 - A run whose last change came before Antigravity last started was cut short, so it shows as finished.
 - A conversation waiting for your approval shows as running: Antigravity's list doesn't say so.
-- Conversations run by Antigravity's command-line agent (`agy`, which Orca also runs) are left out: Antigravity never marks those running. Orca's own list shows the ones Orca runs.
-- They can't be tagged or snoozed.
+- Conversations run by Antigravity's command-line agent (`agy`, which Orca also runs) are left out: Antigravity's list never marks those running. Orca's own list shows the ones Orca runs, [with their swarm agents](#orca-threads).
+- They can't be tagged or snoozed, but they can be [hidden](#hide).
 
 #### Orca threads
 
@@ -153,17 +156,51 @@ The agent threads open in Orca's tabs show, led by their agent's icon (Claude's,
 
 - They are read only while the keep-on-top window or the menu bar panel shows, and the menu bar's counts stay Claude's.
 - A Claude session Orca runs is listed once, as Claude's own terminal session (which knows when it waits on you and what it's doing), and a click on it switches to Orca.
+- An Antigravity thread, such as a bot's, can start agents of its own (a swarm) that go on working after its turn ends; Orca then says it's idle. Its row stays in Running while any of them works, or waits on a command it started, with their names under it ("lint-check and test-runner working"; up to three, then "and 2 more"). It's finished once they are. The names and states come from the list of conversations Antigravity's command-line agent keeps (`~/.gemini/antigravity-cli/conversation_summaries.db`). That list can go on saying an agent runs after it was cut short, so one counts only while an `agy` process holds its conversation open, and has written it since that process started.
 - Threads you've closed in Orca, and ones never used, are left out.
 - A thread waiting for your approval shows as running: Orca's record doesn't say so.
-- They can't be tagged or snoozed.
+- They can't be tagged or snoozed, but they can be [hidden](#hide).
+
+#### Claude project threads
+
+The threads of your Claude projects from the last week show beside Claude's sessions, under their project's name: waiting for your answer, to review (an unread reply from the last 3 days), or finished. Threads you resolved are left out, and so are the cards a project posts about a decision. Click one to open its project in Claude: the app's links can't name one thread of a project.
+
+- **Their state is as of the last time the Claude app read the project.** Project threads run on claude.ai, not on this Mac, and the app keeps what it read of a project when you open it. A thread seen working in the last 10 minutes shows as running; seen working longer ago it goes to review, "Was working when Claude last read Website" (its project), since it may have finished. A question seen longer ago says it's as of then too. Open the project in Claude to bring it up to date. A project never opened on this Mac doesn't show.
+- So they start no glow and end none, and the menu bar's counts leave them out.
+- A thread whose work runs in a session on this Mac is listed once, as that session (its state is live), under the project's name, with the thread's title in place of "Local session (from a project)".
+- A thread's title is its own, or its session's; else the one Claude showed when you went to it; else what its first message says.
+- They are read only while the keep-on-top window or the menu bar panel shows. They can't be tagged or snoozed, but they can be [hidden](#hide).
+
+#### Claude sessions in Herdr
+
+A Claude session started in a Herdr terminal is Claude's own terminal session, with the title Claude Code gave it. Click it to switch to Herdr with that session's terminal shown.
+
+- Limbo tells which sessions Herdr runs from the process table: Herdr's terminal server (`herdr-core`) is a parent.
+- On a click it asks Herdr's own command-line tools which terminal it is (`herdr-core ls` and `get`), shows it (`Herdr do agent.focus`), and brings Herdr forward. If they can't find it, Herdr just comes forward.
 
 #### Snooze
 
-Snooze a session that needs you (or is ready for review, or asked you something) when you don't want to deal with it yet: **For 1 Hour**, **For 3 Hours** or **Until Tomorrow Morning** (9:00). Pick it from the session's right-click menu, anywhere it shows, or from the **Snooze 1h 3h Tomorrow** buttons under a card in the strip, the bar and the dots.
+Snooze a Claude session that isn't running (it needs you, is ready for review, or finished) when you don't want to deal with it yet: **For 1 Hour**, **For 3 Hours** or **Until Tomorrow Morning** (9:00). Pick it from the session's right-click menu, anywhere it shows, or from the **Snooze 1h 3h Tomorrow** buttons under a card in the strip, the bar and the dots.
 
-- A snoozed session moves to its own Snoozed section, dimmed with a moon and when it wakes ("Until 8:02 PM"). It no longer counts as needing you, in the header or the menu bar, and never starts a glow. The strip, the bar and the dots show a moon with how many are snoozed; its menu wakes one, or all, or opens one in Claude.
-- It wakes on its own at that time, back where it was; one that needs you glows amber again, as if it had just asked. It wakes early if the session moves on: you answer it, or it ends another turn. **Wake Now** in its right-click menu brings it back at once.
+- A snoozed session leaves the window's list. It no longer counts as needing you, in the header or the menu bar, and never starts a glow. A moon in the window's header (and in the strip, the bar and the dots) shows how many are snoozed; its menu says when each wakes, and wakes one, or all, or opens one in Claude. In a narrow window the moon gives way to the counts.
+- The menu bar panel keeps them in a folded Snoozed section, dimmed, with when each wakes ("Until 8:02 PM").
+- It wakes on its own at that time, back where it was; one that needs you glows amber again, as if it had just asked, and a finished one is back among the window's finished sessions for 2 hours. It wakes early if the session moves on: you answer it, or it ends another turn. **Wake Now** in its right-click menu brings it back at once.
 - Snoozes live in Limbo's own settings, like tags; sessions started in a terminal can't be snoozed.
+
+#### Hide
+
+Hide a session or thread you're done with for now, from any app, until it next updates:
+
+- **In the list:** point at its row and click the eye that takes the place of its time (on a card, it's next to the reply button).
+- **In the strip, the bar and the dots:** click **Hide** under its card, next to Snooze.
+- **Anywhere:** **Hide Until Next Update** in its right-click menu.
+
+Then:
+
+- It leaves the keep-on-top window, every layout and the counts, and never starts a glow.
+- It comes back by itself when it changes: it runs again or ends a newer turn (for a Claude session, when you send it something from Claude).
+- The menu bar panel keeps hidden ones in a folded Hidden section; **Show Again** in a row's right-click menu brings one back at once.
+- Hides live in Limbo's own settings, by the session's or thread's id; running sessions and ones started in a terminal can't be hidden.
 
 #### Glows
 
@@ -210,12 +247,13 @@ Panel groups, first rule that matches wins:
 | Your turn | The Claude app's own end-of-turn summary (`postTurnSummary` in the session's `local_<id>.json`) is current and says `blocked`, `need_input` or `failed`, or the session stopped with an error in the last 7 days. The row shows what it needs from you. Questions older than 3 days fold under "older"; older than 7 days drop off. |
 | Just finished | The turn has ended but the app has not written its summary yet (usually seconds). |
 | Ready for review | The summary says `review_ready`, and you have not opened the session in Claude since its turn ended (the record's `lastFocusedAt`, which Claude sets each time the session comes into view). Once you have, it counts as done. A session that finishes while you are already looking at it stays here until it next comes into view. |
+| Hidden | You hid it, and it hasn't changed since (it is not running and has ended no newer turn). |
 | Snoozed | You snoozed it, and its time hasn't come and it hasn't moved on since (and it is not running). |
 | On hold | You tagged it On hold (and it is not running). |
 | Done | Anything else from the last 7 days, collapsed. |
-| In a terminal | Idle sessions started in a terminal. They have no summary, so they never count as your turn. Collapsed. |
+| In a terminal | Idle sessions started in a terminal (including ones a terminal app like Herdr runs). They have no summary, so they never count as your turn. Collapsed. Each shows the title Claude Code gave it, as a terminal tab does, rather than the folder-based name it starts with. One Herdr runs opens in Herdr; others can't be opened from here. |
 
-Archived sessions are hidden. Clicking a row opens it in the Claude app (`claude://claude.ai/epitaxy/<id>`); terminal sessions can't be opened from here. **Not detectable:** a permission prompt in the middle of a turn. No file on disk records it, so that session shows as Running.
+Archived sessions are hidden. Clicking a row opens it in the Claude app (`claude://claude.ai/epitaxy/<id>`); terminal sessions can't be opened from here, except ones [Herdr](#claude-sessions-in-herdr) runs. **Not detectable:** a permission prompt in the middle of a turn. No file on disk records it, so that session shows as Running.
 
 #### What it reads
 
@@ -226,11 +264,13 @@ Archived sessions are hidden. Clicking a row opens it in the Claude app (`claude
 - A running session that has written nothing for 10 minutes (its transcript, its agents' transcripts under `<session>/subagents`, its workflow files under `<session>/workflows`) gets the hourglass and "No output for 12 min": it may be stuck, or in one long command.
 - ChatGPT's Codex threads, only while the panel or the window is showing: which rollout files (`~/.codex/sessions/…/rollout-…-<id>.jsonl`) the ChatGPT app's Codex server holds open (via `libproc`, every 2 s), the first 16 KB of each once (its folder, and whether you started it), then only the lines it gains, checking the start of each for a turn starting or ending and the kind of step. Names come from `~/.codex/session_index.jsonl`, read again only when it changes. It looks for ChatGPT's Codex server every 10 s while none is running, and every 30 s otherwise. On this Mac a check with nothing new takes under 0.1 ms, looking for the server about 2 ms, and the first read of two open threads about 110 ms (`--codex-bench`).
 - Cursor's agent threads, only while the panel or the window is showing and Cursor is running: a stat every 2 s of Cursor's state database (`~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`) and its write-ahead log, and, only when one of them changed (about every 15 s while Cursor works), one indexed query on its small list of threads (`composerHeaders`: name, folder, the line Cursor shows under it, whether a run is going or waits for approval). The database is opened read-only and closed straight after each query, so no read is left open while Cursor writes. Conversations themselves are never read. It looks for Cursor every 10 s while it isn't running, and every 30 s otherwise. On this Mac a tick with nothing new takes about 0.004 ms and a read of the list about 0.2 ms (`--cursor-bench`).
-- Antigravity's agent conversations, only while the panel or the window is showing and Antigravity is running: a stat every 2 s of its list of conversations (`~/.gemini/antigravity/conversation_summaries.db`) and that database's write-ahead log, and, only when one of them changed, one query on it (title, folder, run status, when it last changed and when you last wrote). It's opened read-only and closed straight after; when Antigravity has the database closed, its log is gone and the file itself is current, so it's read then as a snapshot that takes no lock. Conversations themselves are never read. On this Mac a tick with nothing new takes about 0.003 ms and a read about 0.3 ms (`--antigravity-bench`).
-- Orca's threads, only while the panel or the window is showing and Orca is running: a stat every 2 s of Orca's session database (`~/Library/Application Support/orca/agent-session-domain.db`) and its write-ahead log, and, only when one of them changed, one query for the threads open in its tabs (agent, name, folder, the last turn's state and outcome, the last activity, the agent's own id for it), plus its worktree names. It's opened read-only and closed straight after. Conversations themselves are never read. On this Mac a tick with nothing new takes about 0.004 ms and a read about 0.7 ms (`--orca-bench`); while an Orca agent is busy its database changes about every tick, so that's a read every 2 s, under 0.04% of a core.
+- Antigravity's agent conversations, only while the panel or the window is showing and Antigravity is running: a stat every 2 s of its list of conversations (`~/.gemini/antigravity/conversation_summaries.db`) and that database's write-ahead log, and, only when one of them changed, one query on it (title, folder, run status, when it last changed and when you last wrote), plus, for a conversation that runs, a stat of its own database and its log, which are watched too. It's opened read-only and closed straight after; when Antigravity has the database closed, its log is gone and the file itself is current, so it's read then as a snapshot that takes no lock. Conversations themselves are never read. On this Mac a tick with nothing new takes about 0.003 ms and a read about 0.3 ms (`--antigravity-bench`).
+- Orca's threads, only while the panel or the window is showing and Orca is running: a stat every 2 s of Orca's session database (`~/Library/Application Support/orca/agent-session-domain.db`) and its write-ahead log, and, only when one of them changed, one query for the threads open in its tabs (agent, name, folder, the last turn's state and outcome, the last activity, the agent's own id for it), plus its worktree names. It's opened read-only and closed straight after. Conversations themselves are never read. On this Mac a tick with nothing new takes about 0.007 ms and a read 1 to 2 ms (`--orca-bench`); while an Orca agent is busy its database changes about every tick, so that's a read every 2 s, about 0.1% of a core. If one of its threads is Antigravity's, the command-line agent's list of conversations and its log (`~/.gemini/antigravity-cli/conversation_summaries.db`) are stat'ed and read with it (name, parent and state of each swarm agent, about 0.4 ms); while that says one works, which conversations the `agy` processes hold open (via `libproc`, as ChatGPT's), and a stat of those conversations' files. It looks for `agy` every 30 s then, or every 10 s when one that works isn't held by those it knows. Agents' conversations are never opened.
+- Claude project threads, only while the panel or the window is showing: a stat every 2 s of the few files of the Claude app's web cache (`IndexedDB/https_claude.ai_0.indexeddb.leveldb` in `~/Library/Application Support/Claude`), read when they changed, at most every 10 s, without a lock. Only the records of your projects and the app's list of them are decoded, each only when the app wrote it again, and of a project only its list of threads: the messages are passed over. A thread with no title there gets the one in the app's list of places you've been (`Session Storage`). The list of projects is one entry in the app's saved queries, which also hold your account's details; only the projects' names are kept. It's an undocumented format that an update of the app could change; then project threads just don't show. On this Mac decoding all of it takes about 20 ms, and a read where none of it changed about 1 ms (`--project-bench`); while you use the Claude app it rewrites its saved queries every minute or two.
+- Terminal sessions Herdr runs: each one's parents in the process table, once per session. On a click, Herdr's own command-line tools (`herdr-core ls` and `get`, `Herdr do agent.focus`), each answering in a few milliseconds.
 - It never opens the `*.key` files, and never changes Claude's, ChatGPT's, Cursor's, Antigravity's or Orca's files.
 
-Limbo's own settings (tags, glow, tag style, window size and place, time range) are in its defaults domain, `com.maheshauti.limbo-tasks`; tags are kept by session id under `sessionTags`, snoozes under `sessionSnoozes`.
+Limbo's own settings (tags, glow, tag style, window size and place, time range) are in its defaults domain, `com.maheshauti.limbo-tasks`; tags are kept by session id under `sessionTags`, snoozes under `sessionSnoozes`, hides under `sessionHides`.
 
 #### Answer from Cards, step by step
 
@@ -245,7 +285,7 @@ The steps of the last answer, with the time of each since the click and no messa
 
 #### Keyboard focus and the cursor
 
-The window is a non-activating panel that can never become the key window, so it never takes the keyboard from a game or a video. macOS shows cursor changes only from the frontmost app, which this window never makes Limbo; the resize cursors still show because, while the pointer is on an edge, Limbo turns on the window server's private `SetsCursorInBackground` setting, and turns it off again (after putting the arrow back) when the pointer leaves. The New Tag box is a separate panel that can take the keyboard without making Limbo the app in front.
+The window is a non-activating panel that can never become the key window, so it never takes the keyboard from a game or a video. macOS shows cursor changes only from the frontmost app, which this window never makes Limbo; the resize cursors still show because, while the pointer is on an edge, Limbo turns on the window server's private `SetsCursorInBackground` setting, and turns it off again (after putting the arrow back) when the pointer leaves. Every link and button (rows, chips, a card's buttons, the header's chips and menus) shows the pointing hand the same way, with the setting on only while the pointer is on one. macOS shows no tooltips for an app that isn't in front either, so Limbo draws the Hide buttons' own, to the button's left, after a short pause. The New Tag box is a separate panel that can take the keyboard without making Limbo the app in front.
 
 #### Cost
 
@@ -258,6 +298,7 @@ The window is a non-activating panel that can never become the key window, so it
 
 ```bash
 limbo-tasks --dump                                  # group, age and title per row, plus counts
+limbo-tasks --open pid:<pid>                        # open one row as a click does (local_<id> for a desktop session)
 limbo-tasks --snapshot out.png [--dark] [--sample [--sample-apps]] [--expand] [--rows N]   # --sample-apps: made-up sessions from every app
 limbo-tasks --snapshot out.png --floating [--glow calm|aurora|ember|corners|tide|rise|heartbeat] [--tint red|orange|rose|green] [--phase 1.5]
 limbo-tasks --snapshot out.png --floating --attention | --flash | --done [--phase 0.7]   # amber, green flash, all finished
@@ -265,15 +306,17 @@ limbo-tasks --snapshot out.png --floating --size 440x260 | 440xauto             
 limbo-tasks --snapshot out.png --floating [--mini] [--filter running|needsYou|review] [--contrast] [--solid]
 limbo-tasks --snapshot out.png --floating --layout strip|bar|dots|columns [--hover local_s1]   # --size 1400 for the bar's width
 limbo-tasks --snapshot out.png --floating --response local_s7 [--live] [-tagStyle outline|filled|dot|text]
+limbo-tasks --snapshot out.png --floating --hover-row local_s8 [--hint]   # a row or card as if the pointer were on it (--hint: with its tooltip)
 limbo-tasks --glow-cycle 16                         # Random in an offscreen window: effect each second, then CPU used
 limbo-tasks --gesture-check                         # chips, cards, replies, snooze, the New Tag box, close, pill, layouts (off screen)
 limbo-tasks --resize-check                          # dragging the edges, and never becoming the front app
-limbo-tasks --self-test                             # states, tags, snoozes, glow decisions, cards, answers, background tasks, ChatGPT, Cursor, Antigravity and Orca threads
+limbo-tasks --self-test                             # states, tags, snoozes, glow decisions, cards, answers, background tasks, ChatGPT, Cursor, Antigravity, Orca, its swarm agents and Claude project threads
 limbo-tasks --bench-panel 20 [--fresh] [--real]     # memory across panel open/close cycles
 limbo-tasks --codex-bench                           # what reading ChatGPT's threads costs, on this Mac's open threads
 limbo-tasks --cursor-bench                          # what reading Cursor's threads costs, on this Mac's Cursor
 limbo-tasks --antigravity-bench                     # what reading Antigravity's conversations costs, on this Mac
 limbo-tasks --orca-bench                            # what reading Orca's threads costs, on this Mac
+limbo-tasks --project-bench                         # what reading Claude's project threads costs, on this Mac
 kill -USR1 $(pgrep -x limbo-tasks)                  # counts only -> ~/Library/Caches/com.maheshauti.limbo-tasks.stats.json,
                                                     # a picture of the menu bar button -> ...limbo-tasks.menubar.png,
                                                     # and the glow's state (effect, active, animating, size) -> ...limbo-tasks.glow.json
